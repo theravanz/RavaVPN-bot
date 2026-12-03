@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+aiosqlite:///./bot.db"
     web_api_url: str = "http://localhost:3000"
     web_app_url: str = ""  # Публичный HTTPS URL для кнопок в Telegram (задать в .env)
+    # Адрес Telegram Mini App (SvelteKit). Пусто — кнопка приложения не показывается.
+    miniapp_url: str = "https://app.ravaconnect.space"
     telegram_auth_secret: str = ""
     bot_username: str = "RavaVPN_bot"  # для реферальных deep-link'ов
 

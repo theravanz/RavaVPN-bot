@@ -1,10 +1,11 @@
 import logging
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import json
 
 from sqlalchemy import (
-    BigInteger, Boolean, DateTime, Numeric, String, Text,
-    func, inspect as sa_inspect, select, text, update,
+    BigInteger, Boolean, DateTime, Integer, Numeric, String, Text,
+    and_, func, inspect as sa_inspect, or_, select, text, update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -82,6 +83,111 @@ DEFAULT_PLANS = [
 ]
 
 
+# ========= ТАРИФЫ МИНИ-ПРИЛОЖЕНИЯ (правятся из админки) =========
+class MiniappTariff(Base):
+    __tablename__ = "miniapp_tariffs"
+
+    key: Mapped[str] = mapped_column(String(16), primary_key=True)  # LITE/BASIC/PRO/ULTRA/CUSTOM
+    name: Mapped[str] = mapped_column(String(32))
+    monthly_price: Mapped[float] = mapped_column(Numeric(10, 2), default=0)
+    base_gb: Mapped[int | None] = mapped_column(Integer, nullable=True)  # None — безлимит
+    lte_gb: Mapped[int | None] = mapped_column(Integer, nullable=True)   # None — без LTE
+    devices: Mapped[int] = mapped_column(Integer, default=1)
+    servers: Mapped[int] = mapped_column(Integer, default=1)
+    bonus: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    image: Mapped[str] = mapped_column(String(128), default="")
+    # CUSTOM: доплата за каждое устройство сверх первого
+    device_price: Mapped[float] = mapped_column(Numeric(10, 2), default=0)
+    # CUSTOM: ползунки трафика/LTE — JSON-массив [{label, gb, add}]
+    traffic_steps: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lte_steps: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    sort: Mapped[int] = mapped_column(Integer, default=0)
+
+
+_DEFAULT_TRAFFIC_STEPS = [
+    {"label": "50", "gb": 50, "add": 0},
+    {"label": "100", "gb": 100, "add": 50},
+    {"label": "250", "gb": 250, "add": 135},
+    {"label": "500", "gb": 500, "add": 235},
+    {"label": "1 ТБ", "gb": 1024, "add": 345},
+    {"label": "∞", "gb": None, "add": 480},
+]
+_DEFAULT_LTE_STEPS = [
+    {"label": "0", "gb": 0, "add": 0},
+    {"label": "10", "gb": 10, "add": 45},
+    {"label": "25", "gb": 25, "add": 105},
+    {"label": "50", "gb": 50, "add": 180},
+    {"label": "75", "gb": 75, "add": 255},
+    {"label": "100", "gb": 100, "add": 315},
+    {"label": "150", "gb": 150, "add": 475},
+    {"label": "200", "gb": 200, "add": 630},
+]
+
+DEFAULT_MINIAPP_TARIFFS = [
+    {
+        "key": "LITE", "name": "LITE", "monthly_price": 10.0,
+        "base_gb": 55, "lte_gb": None, "devices": 1, "servers": 1,
+        "bonus": None, "image": "/tariffs/lite.png", "device_price": 0,
+        "traffic_steps": None, "lte_steps": None, "is_active": True, "sort": 0,
+    },
+    {
+        "key": "BASIC", "name": "BASIC", "monthly_price": 199.0,
+        "base_gb": 250, "lte_gb": 25, "devices": 2, "servers": 9,
+        "bonus": None, "image": "/tariffs/basic.png", "device_price": 0,
+        "traffic_steps": None, "lte_steps": None, "is_active": True, "sort": 1,
+    },
+    {
+        "key": "PRO", "name": "PRO", "monthly_price": 249.0,
+        "base_gb": 500, "lte_gb": 50, "devices": 4, "servers": 9,
+        "bonus": None, "image": "/tariffs/pro.png", "device_price": 0,
+        "traffic_steps": None, "lte_steps": None, "is_active": True, "sort": 2,
+    },
+    {
+        "key": "ULTRA", "name": "ULTRA", "monthly_price": 299.0,
+        "base_gb": None, "lte_gb": 75, "devices": 6, "servers": 9,
+        "bonus": "+ бонусные", "image": "/tariffs/ultra.png", "device_price": 0,
+        "traffic_steps": None, "lte_steps": None, "is_active": True, "sort": 3,
+    },
+    {
+        "key": "CUSTOM", "name": "CUSTOM", "monthly_price": 199.0,
+        "base_gb": None, "lte_gb": None, "devices": 10, "servers": 9,
+        "bonus": None, "image": "/tariffs/custom.png", "device_price": 10.0,
+        "traffic_steps": json.dumps(_DEFAULT_TRAFFIC_STEPS, ensure_ascii=False),
+        "lte_steps": json.dumps(_DEFAULT_LTE_STEPS, ensure_ascii=False),
+        "is_active": True, "sort": 4,
+    },
+]
+
+
+# ========= ПРОМОКОДЫ =========
+class PromoCode(Base):
+    __tablename__ = "promo_codes"
+
+    code: Mapped[str] = mapped_column(String(32), primary_key=True)
+    # unlimited — безлимитный трафик; percent/fixed — скидка (на будущее)
+    kind: Mapped[str] = mapped_column(String(16), default="unlimited")
+    value: Mapped[float] = mapped_column(Numeric(10, 2), default=0)
+    plan_keys: Mapped[str | None] = mapped_column(String(64), nullable=True)  # CSV, None — все
+    max_uses: Mapped[int] = mapped_column(Integer, default=0)  # 0 — без лимита
+    used_count: Mapped[int] = mapped_column(Integer, default=0)
+    per_user_limit: Mapped[int] = mapped_column(Integer, default=1)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class PromoRedemption(Base):
+    __tablename__ = "promo_redemptions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(32), index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    order_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending")  # pending | paid | failed
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
 # ========= ПОЛЬЗОВАТЕЛИ =========
 class User(Base):
     __tablename__ = "users"
@@ -122,6 +228,7 @@ class Subscription(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, index=True)
     plan: Mapped[str] = mapped_column(String(8))  # -> Plan.key
     status: Mapped[str] = mapped_column(String(16), default="active")  # active | expired | cancelled
+    devices: Mapped[int] = mapped_column(Integer, default=3)  # лимит устройств (HWID)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
@@ -201,6 +308,7 @@ def _add_missing_columns(sync_conn):
     subs_new = {
         "status": "VARCHAR(16) NOT NULL DEFAULT 'active'",
         "started_at": "TIMESTAMP NOT NULL DEFAULT NOW()",
+        "devices": "INTEGER NOT NULL DEFAULT 3",
     }
     for name, ddl in subs_new.items():
         if name not in scols:
@@ -222,6 +330,10 @@ async def init_db():
                 session.add(Plan(key=key, name=name, days=days, price=price, sort=sort, is_active=active))
             else:
                 p.is_active = active  # пока нет UI для активности — держим в синхроне
+        # тарифы мини-приложения: создаём при первом запуске, цены не перетираем
+        for data in DEFAULT_MINIAPP_TARIFFS:
+            if not await session.get(MiniappTariff, data["key"]):
+                session.add(MiniappTariff(**data))
         await session.commit()
 
 
@@ -240,6 +352,218 @@ async def get_plans() -> list[Plan]:
 async def get_plan(key: str) -> Plan | None:
     async with SessionMaker() as session:
         return await session.get(Plan, key)
+
+
+# ========= ТАРИФЫ МИНИ-ПРИЛОЖЕНИЯ =========
+async def get_miniapp_tariffs(only_active: bool = False) -> list[MiniappTariff]:
+    async with SessionMaker() as session:
+        stmt = select(MiniappTariff).order_by(MiniappTariff.sort)
+        if only_active:
+            stmt = stmt.where(MiniappTariff.is_active == True)  # noqa: E712
+        return list((await session.scalars(stmt)).all())
+
+
+async def get_miniapp_tariff(key: str) -> MiniappTariff | None:
+    async with SessionMaker() as session:
+        return await session.get(MiniappTariff, key)
+
+
+async def update_miniapp_tariff(key: str, **fields) -> MiniappTariff | None:
+    async with SessionMaker() as session:
+        tariff = await session.get(MiniappTariff, key)
+        if not tariff:
+            return None
+        for name, value in fields.items():
+            if hasattr(tariff, name):
+                setattr(tariff, name, value)
+        await session.commit()
+        return tariff
+
+
+# ========= ПРОМОКОДЫ =========
+def normalize_promo(code: str | None) -> str:
+    return (code or "").strip().upper()
+
+
+async def get_promo(code: str) -> PromoCode | None:
+    async with SessionMaker() as session:
+        return await session.get(PromoCode, normalize_promo(code))
+
+
+async def list_promos(limit: int = 30) -> list[PromoCode]:
+    async with SessionMaker() as session:
+        return list(
+            (await session.scalars(
+                select(PromoCode).order_by(PromoCode.created_at.desc()).limit(limit)
+            )).all()
+        )
+
+
+async def save_promo(
+    code: str,
+    *,
+    kind: str = "unlimited",
+    value: float = 0,
+    plan_keys: str | None = None,
+    max_uses: int = 0,
+    per_user_limit: int = 1,
+    expires_at: datetime | None = None,
+) -> PromoCode:
+    normalized = normalize_promo(code)
+    async with SessionMaker() as session:
+        promo = await session.get(PromoCode, normalized)
+        if not promo:
+            promo = PromoCode(code=normalized, used_count=0)
+            session.add(promo)
+        promo.kind = kind
+        promo.value = value
+        promo.plan_keys = plan_keys
+        promo.max_uses = max_uses
+        promo.per_user_limit = per_user_limit
+        promo.expires_at = expires_at
+        promo.is_active = True
+        await session.commit()
+        return promo
+
+
+async def toggle_promo(code: str) -> bool | None:
+    async with SessionMaker() as session:
+        promo = await session.get(PromoCode, normalize_promo(code))
+        if not promo:
+            return None
+        promo.is_active = not promo.is_active
+        await session.commit()
+        return promo.is_active
+
+
+async def delete_promo(code: str) -> bool:
+    async with SessionMaker() as session:
+        promo = await session.get(PromoCode, normalize_promo(code))
+        if not promo:
+            return False
+        await session.delete(promo)
+        await session.commit()
+        return True
+
+
+async def set_promo_plan_filter(code: str, plan_keys: str | None) -> None:
+    async with SessionMaker() as session:
+        promo = await session.get(PromoCode, normalize_promo(code))
+        if promo:
+            promo.plan_keys = plan_keys
+            await session.commit()
+
+
+def promo_plan_label(plan_keys: str | None) -> str:
+    if not plan_keys:
+        return "все тарифы"
+    return ", ".join(k.strip() for k in plan_keys.split(",") if k.strip())
+
+
+async def validate_promo(
+    code: str | None, tg_id: int, plan_key: str
+) -> tuple[PromoCode | None, str | None]:
+    """Проверяет промокод без списания. (promo, None) или (None, причина)."""
+    normalized = normalize_promo(code)
+    if not normalized:
+        return None, "Пустой промокод"
+
+    async with SessionMaker() as session:
+        promo = await session.get(PromoCode, normalized)
+        if not promo or not promo.is_active:
+            return None, "Промокод не найден или отключён"
+
+        now = _utcnow()
+        if promo.expires_at and promo.expires_at < now:
+            return None, "Срок действия промокода истёк"
+        if promo.max_uses and (promo.used_count or 0) >= promo.max_uses:
+            return None, "Промокод больше не действует"
+
+        if promo.plan_keys:
+            allowed = {k.strip() for k in promo.plan_keys.split(",") if k.strip()}
+            if plan_key not in allowed:
+                return None, "Промокод не действует для этого тарифа"
+
+        if promo.per_user_limit and promo.per_user_limit > 0:
+            cutoff = now - timedelta(hours=1)
+            used = await session.scalar(
+                select(func.count()).select_from(PromoRedemption).where(
+                    PromoRedemption.code == normalized,
+                    PromoRedemption.user_id == tg_id,
+                    or_(
+                        PromoRedemption.status == "paid",
+                        and_(
+                            PromoRedemption.status == "pending",
+                            PromoRedemption.created_at > cutoff,
+                        ),
+                    ),
+                )
+            ) or 0
+            if used >= promo.per_user_limit:
+                return None, "Вы уже использовали этот промокод"
+
+        return promo, None
+
+
+async def reserve_promo(code: str, tg_id: int, order_id: str) -> bool:
+    """Атомарно резервирует использование промокода под заказ."""
+    normalized = normalize_promo(code)
+    async with SessionMaker() as session:
+        promo = await session.get(PromoCode, normalized, with_for_update=True)
+        if not promo or not promo.is_active:
+            return False
+        now = _utcnow()
+        if promo.expires_at and promo.expires_at < now:
+            return False
+        if promo.max_uses and (promo.used_count or 0) >= promo.max_uses:
+            return False
+        if promo.per_user_limit and promo.per_user_limit > 0:
+            cutoff = now - timedelta(hours=1)
+            used = await session.scalar(
+                select(func.count()).select_from(PromoRedemption).where(
+                    PromoRedemption.code == normalized,
+                    PromoRedemption.user_id == tg_id,
+                    or_(
+                        PromoRedemption.status == "paid",
+                        and_(
+                            PromoRedemption.status == "pending",
+                            PromoRedemption.created_at > cutoff,
+                        ),
+                    ),
+                )
+            ) or 0
+            if used >= promo.per_user_limit:
+                return False
+
+        session.add(
+            PromoRedemption(
+                code=normalized, user_id=tg_id, order_id=order_id, status="pending"
+            )
+        )
+        promo.used_count = (promo.used_count or 0) + 1
+        await session.commit()
+        return True
+
+
+async def set_promo_redemption(order_id: str, status: str) -> None:
+    """pending → paid (оплачен) или failed (отменён/не создался)."""
+    if not order_id:
+        return
+    async with SessionMaker() as session:
+        redemption = (
+            await session.scalars(
+                select(PromoRedemption).where(PromoRedemption.order_id == order_id)
+            )
+        ).first()
+        if not redemption or redemption.status == status:
+            return
+        previous = redemption.status
+        redemption.status = status
+        if status == "failed" and previous != "failed":
+            promo = await session.get(PromoCode, redemption.code)
+            if promo and (promo.used_count or 0) > 0:
+                promo.used_count -= 1
+        await session.commit()
 
 
 async def upsert_user(tg_id: int, username: str | None):
