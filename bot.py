@@ -10,12 +10,13 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
-from aiogram.types import LinkPreviewOptions
+from aiogram.types import LinkPreviewOptions, MenuButtonWebApp, WebAppInfo
 
 from database import init_db
 from web_client import outbox_worker
 from handlers_admin import router as admin_router
 from handlers_user import router as user_router
+from config import settings
 
 load_dotenv()   # ← подхватит .env, если он есть; на Render молча пропустит
 
@@ -54,6 +55,19 @@ async def on_startup(bot: Bot):
 
     # фоновая доставка outbox-событий на сайт (не блокирует запуск)
     asyncio.create_task(outbox_worker())
+
+    # Кнопка меню (слева от поля ввода) открывает Telegram Mini App
+    if settings.miniapp_url:
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="Приложение",
+                    web_app=WebAppInfo(url=settings.miniapp_url),
+                )
+            )
+            logging.info(f"✅ Mini App: {settings.miniapp_url}")
+        except Exception as e:  # noqa: BLE001
+            logging.warning(f"Не удалось установить кнопку Mini App: {e}")
 
     if WEBHOOK_URL:
         await bot.set_webhook(

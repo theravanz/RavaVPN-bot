@@ -1,5 +1,7 @@
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.types import WebAppInfo
 
+from config import settings as bot_settings
 from database import Settings
 
 
@@ -9,6 +11,10 @@ MODE_ASSISTANT = "assistant"  # бот — только помощник сай�
 
 def main_menu_keyboard(s: Settings):
     kb = InlineKeyboardBuilder()
+
+    if bot_settings.miniapp_url:
+        # Первая кнопка — запуск мини-приложения (личный кабинет в Telegram)
+        kb.button(text="🚀 Открыть приложение", web_app=WebAppInfo(url=bot_settings.miniapp_url))
 
     if getattr(s, "bot_mode", "hybrid") == MODE_ASSISTANT:
         # режим «помощник сайту»: вся функциональность — на сайте
@@ -25,7 +31,7 @@ def main_menu_keyboard(s: Settings):
     kb.button(text="ℹ️ INFO", callback_data="menu:info")
     kb.button(text="🚀 Хочу свой VPN", callback_data="menu:own_vpn")
     kb.button(text="🌐 Change language (EN)", callback_data="menu:lang")
-    kb.adjust(1, 2, 2, 1, 1)
+    kb.adjust(1, 1, 2, 2, 1, 1)
     return kb.as_markup()
 
 
@@ -66,6 +72,8 @@ def custom_menu_kb(s: Settings):
     kb.button(text="✏️ Изменить название", callback_data="cus:name")
     kb.button(text="🌎 Локации", callback_data="cus:locations")
     kb.button(text="💰 Изменить цену", callback_data="cus:prices")
+    kb.button(text="🛒 Тарифы мини-аппа", callback_data="cus:ma")
+    kb.button(text="🎁 Промокоды", callback_data="cus:promos")
     kb.button(text="🧩 Главное меню", callback_data="cus:stub")
     kb.button(text="🔗 Ссылка подписки", callback_data="cus:stub")
     kb.button(
@@ -81,7 +89,10 @@ def custom_menu_kb(s: Settings):
     kb.button(text="👨‍💻 Изменить техподдержку", callback_data="cus:support")
     kb.button(text="🔔 Канал уведомлений", callback_data="cus:logs")
     kb.button(text="🕓 Часовой пояс", callback_data="cus:tz")
-    kb.button(text="🖼 Картинки к сообщениям", callback_data="cus:stub")
+    kb.button(
+        text=f"🖼 Картинка главного меню: {'✅ есть' if s.main_menu_photo_id else '❌ нет'}",
+        callback_data="cus:photo",
+    )
     kb.button(
         text=f"🎰 Рулетка: {'✅ вкл' if s.roulette_enabled else '❌ выкл'}",
         callback_data="cus:tgl:roulette_enabled",

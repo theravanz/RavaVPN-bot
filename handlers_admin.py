@@ -12,8 +12,10 @@ from sqlalchemy import func, select
 from config import settings
 from database import (
     MIN_PRICES, Payment, Plan, SessionMaker, Settings, Subscription, User,
-    _utcnow, fmt_money, get_admin_summary, get_plan, get_plans,
-    get_settings, get_stats,
+    _utcnow, delete_promo, fmt_money, get_admin_summary, get_miniapp_tariff,
+    get_miniapp_tariffs, get_plan, get_plans, get_promo, get_settings, get_stats,
+    list_promos, normalize_promo, promo_plan_label, save_promo,
+    set_promo_plan_filter, toggle_promo, update_miniapp_tariff,
 )
 from filters import IsAdmin
 from keyboards import (
@@ -32,6 +34,11 @@ class CustomStates(StatesGroup):
     locations = State()
     photo = State()
     price = State()
+    ma_value = State()
+    promo_code = State()
+    promo_value = State()
+    promo_max = State()
+    promo_days = State()
     channel = State()
     support = State()
     logs = State()
@@ -412,6 +419,39 @@ async def cus_locations(callback: CallbackQuery, state: FSMContext):
     )
 
 
+@router.callback_query(F.data == "cus:photo")
+async def cus_photo(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(CustomStates.photo)
+    await callback.answer()
+    s = await get_settings()
+    has_photo = bool(s.main_menu_photo_id)
+    kb = InlineKeyboardBuilder()
+    if has_photo:
+        kb.button(text="🗑 Удалить фото", callback_data="cus:photo:clear")
+    kb.button(text="⬅️ Назад", callback_data="cus:back")
+    kb.adjust(1)
+    await callback.message.answer(
+        (
+            "🖼 <b>Картинка главного меню</b>\n\n"
+            "Отправь фото следующим сообщением — оно появится в /start.\n"
+            + ("Сейчас фото установлено." if has_photo else "Сейчас фото не установлено.")
+        )
+        + CANCEL_HINT,
+        reply_markup=kb.as_markup(),
+    )
+
+
+@router.callback_query(F.data == "cus:photo:clear")
+async def cus_photo_clear(callback: CallbackQuery, state: FSMContext):
+    async with SessionMaker() as session:
+        s = await session.get(Settings, 1)
+        s.main_menu_photo_id = None
+        await session.commit()
+    await state.clear()
+    await callback.answer("🗑 Фото удалено")
+    await _render_custom(callback.message)
+
+
 # ---- название / локации / фото ----
 @router.message(CustomStates.name, F.text)
 async def save_name(message: Message, state: FSMContext):
@@ -449,7 +489,21 @@ async def save_photo(message: Message, state: FSMContext):
         s.main_menu_photo_id = file_id
         await session.commit()
     await state.clear()
-    await message.answer("✅ Фото сохранено, проверь /start")
+    await _delete_and_confirm(message, "✅ Фото сохранено, проверь /start")
+
+
+@router.message(CustomStates.photo, F.text == "-")
+async def cus_photo_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await _after_cancel_input(message)
+
+
+@router.message(CustomStates.photo)
+async def cus_photo_wrong(message: Message):
+    await message.answer(
+        "⚠️ Нужно именно фото. Отправь картинку как фото (не файлом) "
+        "или нажми «Назад»." + CANCEL_HINT
+    )
 
 
 # ---- ЦЕНЫ ----
@@ -590,6 +644,428 @@ async def save_price(message: Message, state: FSMContext):
 
     await state.clear()
     await _delete_and_confirm(message, label)
+
+
+# ---- ТАРИФЫ МИНИ-ПРИЛОЖЕНИЯ ----
+def _traffic_label(base_gb: int | None) -> str:
+    return "∞" if base_gb is None else f"{base_gb} ГБ"
+
+
+def _lte_label(lte_gb: int | None) -> str:
+    return "нет" if lte_gb is None else f"{lte_gb} ГБ"
+
+
+def _ma_card_text(t) -> str:
+    return (
+        f"🛒 <b>Тариф {t.key}</b>\n\n"
+        f"💰 Цена: <b>{fmt_money(float(t.monthly_price))} ₽/мес</b>\n"
+        f"📊 Базовый трафик: <b>{_traffic_label(t.base_gb)}</b>\n"
+        f"📡 LTE: <b>{_lte_label(t.lte_gb)}</b>\n"
+        f"💻 Устройств: <b>{t.devices}</b>\n"
+        f"🌍 Серверов: <b>{t.servers}</b>"
+        + (
+            f"\n➕ Доплата за устройство: <b>{fmt_money(float(t.device_price))} ₽/мес</b>"
+            if t.key == "CUSTOM" else ""
+        )
+        + f"\n\nСтатус: <b>{'включён' if t.is_active else 'выключен'}</b>"
+    )
+
+
+def _ma_card_kb(t):
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"💰 Цена: {fmt_money(float(t.monthly_price))} ₽", callback_data=f"cus:ma:edit:{t.key}:price")
+    kb.button(text=f"📊 Базовый: {_traffic_label(t.base_gb)}", callback_data=f"cus:ma:edit:{t.key}:base")
+    kb.button(text=f"📡 LTE: {_lte_label(t.lte_gb)}", callback_data=f"cus:ma:edit:{t.key}:lte")
+    kb.button(text=f"💻 Устройства: {t.devices}", callback_data=f"cus:ma:edit:{t.key}:devices")
+    kb.button(text=f"🌍 Серверы: {t.servers}", callback_data=f"cus:ma:edit:{t.key}:servers")
+    if t.key == "CUSTOM":
+        kb.button(
+            text=f"➕ Доплата за устройство: {fmt_money(float(t.device_price))} ₽",
+            callback_data=f"cus:ma:edit:{t.key}:device_price",
+        )
+    kb.button(text="⬅️ К списку", callback_data="cus:ma")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+@router.callback_query(F.data == "cus:ma")
+async def cus_ma(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    tariffs = await get_miniapp_tariffs()
+    lines = []
+    for t in tariffs:
+        lte = "" if t.lte_gb is None else f" + {t.lte_gb} ГБ LTE"
+        lines.append(
+            f"{'✅' if t.is_active else '⏸'} <b>{t.key}</b> — {fmt_money(float(t.monthly_price))} ₽/мес · "
+            f"{_traffic_label(t.base_gb)}{lte} · {t.devices} устр."
+        )
+    kb = InlineKeyboardBuilder()
+    for t in tariffs:
+        kb.button(text=f"{'✅' if t.is_active else '⏸'} {t.key}", callback_data=f"cus:ma:t:{t.key}")
+    kb.button(text="⬅️ Назад", callback_data="cus:back")
+    kb.adjust(1)
+    await callback.answer()
+    await _render(
+        callback.message,
+        "🛒 <b>Тарифы мини-приложения</b>\n\n" + "\n".join(lines) + "\n\nВыберите тариф:",
+        kb.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("cus:ma:t:"))
+async def cus_ma_tariff(callback: CallbackQuery):
+    key = callback.data.split(":")[3]
+    t = await get_miniapp_tariff(key)
+    if not t:
+        await callback.answer("❌ Тариф не найден", show_alert=True)
+        return
+    await callback.answer()
+    await _render(callback.message, _ma_card_text(t), _ma_card_kb(t))
+
+
+MA_FIELDS = {
+    "price": ("monthly_price", "цену за месяц в рублях", "price"),
+    "base": ("base_gb", "базовый трафик в ГБ (∞ — безлимит)", "base"),
+    "lte": ("lte_gb", "LTE-трафик в ГБ (0 — без LTE)", "lte"),
+    "devices": ("devices", "лимит устройств", "int"),
+    "servers": ("servers", "количество серверов", "int"),
+    "device_price": ("device_price", "доплату за устройство, ₽/мес", "price"),
+}
+
+
+@router.callback_query(F.data.startswith("cus:ma:edit:"))
+async def cus_ma_edit(callback: CallbackQuery, state: FSMContext):
+    _, _, _, key, field = callback.data.split(":")
+    if field not in MA_FIELDS:
+        await callback.answer("❌ Неизвестное поле", show_alert=True)
+        return
+    t = await get_miniapp_tariff(key)
+    if not t:
+        await callback.answer("❌ Тариф не найден", show_alert=True)
+        return
+    await state.set_state(CustomStates.ma_value)
+    await state.update_data(ma_key=key, ma_field=field)
+    await callback.answer()
+    _, label, _ = MA_FIELDS[field]
+    current = getattr(t, MA_FIELDS[field][0])
+    await callback.message.answer(
+        f"✏️ <b>{key}</b>: отправь {label}.\n"
+        f"Сейчас: <b>{current}</b>" + CANCEL_HINT,
+        reply_markup=back_kb("cus:ma"),
+    )
+
+
+@router.message(CustomStates.ma_value, F.text)
+async def save_ma_value(message: Message, state: FSMContext):
+    raw = message.text.strip().replace("₽", "").replace(" ", "")
+    if raw == "-":
+        await state.clear()
+        await _after_cancel_input(message)
+        return
+
+    data = await state.get_data()
+    key = data.get("ma_key")
+    field = data.get("ma_field")
+    column, _, kind = MA_FIELDS.get(field, (None, None, None))
+    if not key or not column or not kind:
+        await state.clear()
+        await message.answer("⚠️ Что-то пошло не так, открой тариф заново.")
+        return
+
+    value = None
+    if kind == "base":
+        if raw in {"∞", "inf", "unlimited", "безлимит"}:
+            value = None
+        elif raw.isdigit():
+            value = int(raw)
+        else:
+            await message.answer("⚠️ Нужно число ГБ или ∞ для безлимита. Попробуй ещё раз:")
+            return
+    elif kind == "lte":
+        if raw in {"0", "нет", "none", "-"}:
+            value = None
+        elif raw.isdigit():
+            value = int(raw)
+        else:
+            await message.answer("⚠️ Нужно число ГБ или 0 (без LTE). Попробуй ещё раз:")
+            return
+    elif kind == "int":
+        if not raw.isdigit():
+            await message.answer("⚠️ Нужно целое число. Попробуй ещё раз:")
+            return
+        value = int(raw)
+        if column == "devices":
+            value = max(1, min(10, value))
+        elif column == "servers":
+            value = max(1, min(99, value))
+    else:  # price
+        if not raw.replace(".", "", 1).isdigit():
+            await message.answer("⚠️ Нужна цена числом, например <code>199</code>. Попробуй ещё раз:")
+            return
+        value = max(0.0, float(raw))
+
+    t = await update_miniapp_tariff(key, **{column: value})
+    await state.clear()
+    if not t:
+        await message.answer("⚠️ Тариф не найден.")
+        return
+    await message.answer("✅ Сохранено.\n\n" + _ma_card_text(t), reply_markup=_ma_card_kb(t))
+
+
+# ---- ПРОМОКОДЫ ----
+PROMO_KINDS = {
+    "unlimited": "Безлимитный трафик",
+    "percent": "Скидка %",
+    "fixed": "Скидка ₽",
+}
+PLAN_FILTERS: list[str | None] = [None, "1m", "3m", "6m", "12m"]
+
+
+def _promo_card_text(p) -> str:
+    kind = PROMO_KINDS.get(p.kind, p.kind)
+    value = ""
+    if p.kind == "percent":
+        value = f" · {fmt_money(float(p.value))}%"
+    elif p.kind == "fixed":
+        value = f" · {fmt_money(float(p.value))} ₽"
+    uses = "∞" if not p.max_uses else str(p.max_uses)
+    expires = p.expires_at.strftime("%d.%m.%Y") if p.expires_at else "бессрочно"
+    return (
+        f"🎁 <b>{p.code}</b>\n\n"
+        f"Тип: <b>{kind}{value}</b>\n"
+        f"Использовано: <b>{p.used_count} / {uses}</b>\n"
+        f"На пользователя: <b>{p.per_user_limit or '∞'}</b>\n"
+        f"Тарифы: <b>{promo_plan_label(p.plan_keys)}</b>\n"
+        f"Действует до: <b>{expires}</b>\n"
+        f"Статус: <b>{'✅ активен' if p.is_active else '⏸ выключен'}</b>"
+    )
+
+
+def _promo_card_kb(p):
+    kb = InlineKeyboardBuilder()
+    kb.button(
+        text=("⏸ Выключить" if p.is_active else "✅ Включить"),
+        callback_data=f"cus:promo:toggle:{p.code}",
+    )
+    kb.button(text="🎯 Тарифы", callback_data=f"cus:promo:plan:{p.code}")
+    kb.button(text="🗑 Удалить", callback_data=f"cus:promo:del:{p.code}")
+    kb.button(text="⬅️ К списку", callback_data="cus:promos")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+@router.callback_query(F.data == "cus:promos")
+async def cus_promos(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    promos = await list_promos()
+    if promos:
+        lines = []
+        for p in promos:
+            uses = "∞" if not p.max_uses else str(p.max_uses)
+            mark = "✅" if p.is_active else "⏸"
+            lines.append(f"{mark} <b>{p.code}</b> — {PROMO_KINDS.get(p.kind, p.kind)} · {p.used_count}/{uses}")
+        body = "\n".join(lines)
+    else:
+        body = "Пока нет промокодов."
+    kb = InlineKeyboardBuilder()
+    for p in promos:
+        kb.button(text=f"{'✅' if p.is_active else '⏸'} {p.code}", callback_data=f"cus:promo:view:{p.code}")
+    kb.button(text="➕ Создать промокод", callback_data="cus:promo:new")
+    kb.button(text="⬅️ Назад", callback_data="cus:back")
+    kb.adjust(1)
+    await callback.answer()
+    await _render(
+        callback.message,
+        f"🎁 <b>Промокоды</b>\n\n{body}\n\nВыберите промокод или создайте новый:",
+        kb.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("cus:promo:view:"))
+async def cus_promo_view(callback: CallbackQuery):
+    code = normalize_promo(callback.data.split(":")[3])
+    p = next((x for x in await list_promos(200) if x.code == code), None)
+    if not p:
+        await callback.answer("❌ Промокод не найден", show_alert=True)
+        return
+    await callback.answer()
+    await _render(callback.message, _promo_card_text(p), _promo_card_kb(p))
+
+
+@router.callback_query(F.data.startswith("cus:promo:toggle:"))
+async def cus_promo_toggle(callback: CallbackQuery):
+    code = normalize_promo(callback.data.split(":")[3])
+    active = await toggle_promo(code)
+    if active is None:
+        await callback.answer("❌ Промокод не найден", show_alert=True)
+        return
+    await callback.answer("✅ Переключено")
+    p = next((x for x in await list_promos(200) if x.code == code), None)
+    if p:
+        await _render(callback.message, _promo_card_text(p), _promo_card_kb(p))
+
+
+@router.callback_query(F.data.startswith("cus:promo:del:"))
+async def cus_promo_delete(callback: CallbackQuery, state: FSMContext):
+    code = normalize_promo(callback.data.split(":")[3])
+    await delete_promo(code)
+    await cus_promos(callback, state)
+
+
+@router.callback_query(F.data.startswith("cus:promo:plan:"))
+async def cus_promo_plan(callback: CallbackQuery):
+    code = normalize_promo(callback.data.split(":")[3])
+    p = next((x for x in await list_promos(200) if x.code == code), None)
+    if not p:
+        await callback.answer("❌ Промокод не найден", show_alert=True)
+        return
+    try:
+        idx = PLAN_FILTERS.index(p.plan_keys)
+    except ValueError:
+        idx = 0
+    nxt = PLAN_FILTERS[(idx + 1) % len(PLAN_FILTERS)]
+    await set_promo_plan_filter(code, nxt)
+    p = next((x for x in await list_promos(200) if x.code == code), None)
+    await callback.answer("✅ Тарифы обновлены")
+    if p:
+        await _render(callback.message, _promo_card_text(p), _promo_card_kb(p))
+
+
+@router.callback_query(F.data == "cus:promo:new")
+async def cus_promo_new(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(CustomStates.promo_code)
+    await state.update_data(promo_kind=None, promo_value=0, promo_max=0, promo_days=0)
+    await callback.answer()
+    await callback.message.answer(
+        "🎁 <b>Новый промокод</b>\n\n"
+        "Отправь код (буквы/цифры, например <code>FIRST</code>)." + CANCEL_HINT,
+        reply_markup=back_kb("cus:promos"),
+    )
+
+
+@router.message(CustomStates.promo_code, F.text)
+async def save_promo_code(message: Message, state: FSMContext):
+    raw = message.text.strip()
+    if raw == "-":
+        await state.clear()
+        await _after_cancel_input(message)
+        return
+    code = normalize_promo(raw)
+    if not code or len(code) > 32 or not all(c.isalnum() or c in "_-" for c in code):
+        await message.answer("⚠️ Код: до 32 символов, буквы/цифры/_- . Попробуй ещё раз:")
+        return
+    if await get_promo(code):
+        await message.answer("⚠️ Такой промокод уже есть. Отправь другой код:")
+        return
+    await state.update_data(promo_code=code)
+    kb = InlineKeyboardBuilder()
+    for kind, label in PROMO_KINDS.items():
+        kb.button(text=label, callback_data=f"cus:promo:kind:{kind}")
+    kb.button(text="⬅️ Отмена", callback_data="cus:promos")
+    kb.adjust(1)
+    await message.answer(
+        f"🎁 Код <b>{code}</b>. Что он даёт?\n\n"
+        "Для «первого месяца безлимита» выбери безлимит — код по умолчанию "
+        "привяжется к тарифу 1 месяц.",
+        reply_markup=kb.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("cus:promo:kind:"))
+async def cus_promo_kind(callback: CallbackQuery, state: FSMContext):
+    kind = callback.data.split(":")[3]
+    if kind not in PROMO_KINDS:
+        await callback.answer("❌", show_alert=True)
+        return
+    await state.update_data(promo_kind=kind)
+    await callback.answer()
+    if kind == "unlimited":
+        await state.update_data(promo_value=0)
+        await state.set_state(CustomStates.promo_max)
+        await callback.message.answer(
+            "♾ Безлимитный трафик.\n\nСколько всего использований? "
+            "Отправь число (0 — без лимита):" + CANCEL_HINT,
+            reply_markup=back_kb("cus:promos"),
+        )
+        return
+    await state.set_state(CustomStates.promo_value)
+    unit = "%" if kind == "percent" else "₽"
+    await callback.message.answer(
+        f"Отправь размер скидки в {unit}:" + CANCEL_HINT,
+        reply_markup=back_kb("cus:promos"),
+    )
+
+
+@router.message(CustomStates.promo_value, F.text)
+async def save_promo_value(message: Message, state: FSMContext):
+    raw = message.text.strip().replace("%", "").replace("₽", "").replace(" ", "")
+    if raw == "-":
+        await state.clear()
+        await _after_cancel_input(message)
+        return
+    if not raw.replace(".", "", 1).isdigit():
+        await message.answer("⚠️ Нужно число. Попробуй ещё раз:")
+        return
+    await state.update_data(promo_value=float(raw))
+    await state.set_state(CustomStates.promo_max)
+    await message.answer(
+        "Сколько всего использований? Отправь число (0 — без лимита):" + CANCEL_HINT,
+        reply_markup=back_kb("cus:promos"),
+    )
+
+
+@router.message(CustomStates.promo_max, F.text)
+async def save_promo_max(message: Message, state: FSMContext):
+    raw = message.text.strip()
+    if raw == "-":
+        await state.clear()
+        await _after_cancel_input(message)
+        return
+    if not raw.isdigit():
+        await message.answer("⚠️ Нужно целое число (0 — без лимита). Попробуй ещё раз:")
+        return
+    await state.update_data(promo_max=int(raw))
+    await state.set_state(CustomStates.promo_days)
+    await message.answer(
+        "Срок действия в днях (0 — бессрочно):" + CANCEL_HINT,
+        reply_markup=back_kb("cus:promos"),
+    )
+
+
+@router.message(CustomStates.promo_days, F.text)
+async def save_promo_days(message: Message, state: FSMContext):
+    raw = message.text.strip()
+    if raw == "-":
+        await state.clear()
+        await _after_cancel_input(message)
+        return
+    if not raw.isdigit():
+        await message.answer("⚠️ Нужно целое число дней (0 — бессрочно). Попробуй ещё раз:")
+        return
+    data = await state.get_data()
+    code = data.get("promo_code")
+    kind = data.get("promo_kind", "unlimited")
+    value = float(data.get("promo_value", 0))
+    max_uses = int(data.get("promo_max", 0))
+    days = int(raw)
+    expires_at = _utcnow() + timedelta(days=days) if days > 0 else None
+
+    p = await save_promo(
+        code,
+        kind=kind,
+        value=value,
+        # «Первый месяц безлимита» имеет смысл только на месячном тарифе;
+        # админ может расширить список кнопкой «Тарифы».
+        plan_keys="1m" if kind == "unlimited" else None,
+        max_uses=max_uses,
+        per_user_limit=1,
+        expires_at=expires_at,
+    )
+    await state.clear()
+    await message.answer(
+        "✅ Промокод создан.\n\n" + _promo_card_text(p),
+        reply_markup=_promo_card_kb(p),
+    )
 
 
 # ---- МАРКЕТИНГ ----

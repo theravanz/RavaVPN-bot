@@ -12,7 +12,8 @@ from config import settings
 from database import (
     SessionMaker, User,
     attach_referral, ensure_referral_code, find_user_by_ref_code,
-    get_plan, get_plans, get_settings, get_user, upsert_user,
+    get_plan, get_plans, get_settings, get_user, reserve_promo,
+    set_promo_redemption, upsert_user, validate_promo,
 )
 from keyboards import main_menu_keyboard
 from texts import get_main_menu_text, get_stub_text
@@ -373,15 +374,21 @@ async def buy_promo_input(message: Message, state: FSMContext):
     key, n = data["plan_key"], data["devices"]
     plan = await get_plan(key)
 
+    promo_obj, err = await validate_promo(promo, message.from_user.id, key)
+    if err:
+        await message.answer(
+            f"⚠️ {err}.\n\nОтправь другой промокод или нажми «Пропустить»."
+        )
+        return
+
     # подчищаем сообщение шага с промокодом
     try:
         await message.bot.delete_message(message.chat.id, data.get("step_msg"))
     except Exception:
         pass
 
-    # Бэкенда промокодов пока нет — фиксируем код, применить сможет оператор при оплате
-    await state.update_data(promo=promo)
-    await _show_payment_step(message, state, plan, n, promo)
+    await state.update_data(promo=promo_obj.code)
+    await _show_payment_step(message, state, plan, n, promo_obj.code)
 
 
 @router.callback_query(F.data.startswith("buy:method:"))
@@ -394,7 +401,7 @@ async def buy_promo_skipped(callback: CallbackQuery, state: FSMContext):
 
 async def _show_payment_step(msg_for: Message, state: FSMContext, plan, n: int, promo: str | None):
     await state.set_state(BuyFSM.payment)
-    await state.update_data(payment=None)
+    await state.update_data(payment=None, promo=promo)
     kb = InlineKeyboardBuilder()
     for pid, label in PAYMENT_METHODS:
         kb.button(text=label, callback_data=f"buy:pay:{pid}")
@@ -447,6 +454,28 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
     is_gift = data.get("gift", False)
     pay_label = dict(PAYMENT_METHODS).get(pid, "не выбран")
 
+    promo_obj = None
+    if promo:
+        if not plan:
+            await state.clear()
+            await callback.message.answer("⚠️ Тариф не найден. Оформите заказ заново.")
+            return
+        promo_obj, promo_err = await validate_promo(promo, callback.from_user.id, plan.key)
+        if promo_err or not promo_obj:
+            await state.clear()
+            await callback.message.answer(
+                f"⚠️ {promo_err or 'Промокод больше не действует'}. "
+                "Оформите заказ заново — без промокода или с другим кодом."
+            )
+            return
+
+    # итоговая сумма с учётом скидочных промокодов (unlimited цену не меняет)
+    amount = float(plan.price) if plan else 0.0
+    if promo_obj and promo_obj.kind == "percent":
+        amount = round(amount * (1 - min(100.0, float(promo_obj.value)) / 100), 2)
+    elif promo_obj and promo_obj.kind == "fixed":
+        amount = max(0.0, round(amount - float(promo_obj.value), 2))
+
     # реферальный баланс — покажем, сколько доступно списать
     u = await get_user(callback.from_user.id)
     bonus = float(u.referral_balance or 0) if u else 0.0
@@ -479,7 +508,7 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
             + (f"\nПромокод: <code>{promo}</code>" if promo else "")
             + bonus_line + "\n\n"
             "🔄 Создаём платёж в Platega..."
-            f"<i>Ожидайте, ваш счёт составит {plan.price:.0f}₽</i>"
+            f"<i>Ожидайте, ваш счёт составит {amount:.0f}₽</i>"
         ),
         reply_markup=InlineKeyboardBuilder().button(
             text="⏳ Подождите",
@@ -490,8 +519,30 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
     try:
         from database import create_payment
         result = await create_payment(
-            callback.from_user.id, plan.key, plan.price, pid or "sbp"
+            callback.from_user.id, plan.key, amount, pid or "sbp"
         )
+
+        # Резервируем промокод под конкретный заказ. Если не вышло —
+        # помечаем платёж неудачным, чтобы не висел в истории.
+        if promo_obj:
+            reserved = await reserve_promo(
+                promo_obj.code, callback.from_user.id, result["order_id"]
+            )
+            if not reserved:
+                from database import SessionMaker, Payment
+                from sqlalchemy import update
+                async with SessionMaker() as session:
+                    await session.execute(
+                        update(Payment)
+                        .where(Payment.order_id == result["order_id"])
+                        .values(status="failed")
+                    )
+                    await session.commit()
+                await callback.message.answer(
+                    "⚠️ Промокод уже использован или закончился. "
+                    "Оформите заказ заново без промокода."
+                )
+                return
 
         # Сохраняем gift флаг (и devices) в метаданные платежа
         from database import SessionMaker, Payment
@@ -506,6 +557,13 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
                     "devices": n,
                     "is_gift": is_gift,
                     "buyer_id": callback.from_user.id,
+                    **({"promo_code": promo_obj.code} if promo_obj else {}),
+                    # безлимитный промокод: null в traffic_gb = без лимита
+                    **(
+                        {"unlimited": True, "traffic_gb": None, "lte_gb": None}
+                        if promo_obj and promo_obj.kind == "unlimited"
+                        else {}
+                    ),
                 }))
             )
             await session.commit()
@@ -592,6 +650,10 @@ async def buy_verify(callback: CallbackQuery, state: FSMContext):
         plan_key = meta.get("plan_key", "1m")
         devices_limit = meta.get("devices", 3)
 
+        # Промокод использован успешно — фиксируем это для лимитов.
+        if payment.order_id:
+            await set_promo_redemption(payment.order_id, "paid")
+
         from database import get_plan
         plan_obj = await get_plan(plan_key)
         days = plan_obj.days if plan_obj else 30
@@ -609,6 +671,7 @@ async def buy_verify(callback: CallbackQuery, state: FSMContext):
                     user_id=callback.from_user.id,
                     plan=plan_key,
                     status="active",
+                    devices=int(devices_limit or 3),
                     started_at=datetime.utcnow(),
                     expires_at=datetime.utcnow() + timedelta(days=days),
                 ))
@@ -657,6 +720,8 @@ async def buy_verify(callback: CallbackQuery, state: FSMContext):
             ).adjust(1).as_markup(),
         )
     else:
+        if payment.order_id:
+            await set_promo_redemption(payment.order_id, "failed")
         await callback.message.answer(f"❌ Статус платежа: {payment.status}")
 
 
@@ -673,10 +738,10 @@ async def promo_menu(callback: CallbackQuery):
         callback,
         text=(
             "🎁 <b>Промокоды</b>\n\n"
-            "Промокоды заработают вместе с приёмом платежей — поле для них уже есть "
-            "в оформлении подписки (шаг 3) на сайте и в этом боте.\n\n"
-            "Как только запустим — актуальные коды будут появляться в этом разделе "
-            "и в нашем канале. Следите за новостями 😉"
+            "Промокод вводится на шаге 3 оформления подписки — после выбора тарифа "
+            "и количества устройств.\n\n"
+            "Если у вас есть код, просто отправьте его боту в этом шаге. "
+            "Актуальные акции публикуем в канале."
         ),
         kb=_back_to_menu_kb(),
     )
