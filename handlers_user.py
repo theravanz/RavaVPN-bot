@@ -759,6 +759,11 @@ async def info_menu(callback: CallbackQuery):
         kb.button(text="🌐 Личный кабинет на сайте", url=web)
     kb.button(text=f"💬 {TG_SUPPORT_LABEL}", url=TG_SUPPORT_URL)
     kb.adjust(1)
+    trial_line = (
+        f"• Пробный период — {s.trial_days} дн. бесплатно, без привязки карты\n"
+        if s.trial_enabled
+        else ""
+    )
     await callback.message.answer(
         text=(
             "ℹ️ <b>INFO</b>\n\n"
@@ -766,7 +771,7 @@ async def info_menu(callback: CallbackQuery):
             "⚡️ <b>Что важно знать:</b>\n"
             "• Трафик — <b>безлимитный</b> на всех тарифах\n"
             "• Подписка — от одного месяца, чем дольше срок, тем выгоднее\n"
-            "• Пробный период — 3 дня бесплатно, без привязки карты\n"
+            f"{trial_line}"
             "• До 10 устройств в одной подписке\n"
             "• Партнёрская программа — 40% с платежей приглашённых\n\n"
             "🔐 <b>Кабинет на сайте</b> — управление устройствами, рефералы, история и подарки. "
