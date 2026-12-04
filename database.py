@@ -207,6 +207,8 @@ class User(Base):
     referral_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     referral_balance: Mapped[float] = mapped_column(Numeric(10, 2), default=0)
     referral_spent: Mapped[float] = mapped_column(Numeric(10, 2), default=0)
+    # собственный кошелёк: пополняется через Platega, тратится на подписки
+    wallet_balance: Mapped[float] = mapped_column(Numeric(10, 2), default=0)
 
 
 # ========= OUTBOX: события для сайта при недоступности =========
@@ -266,6 +268,7 @@ def _add_missing_columns(sync_conn):
         "referral_code": "VARCHAR(32) NULL",
         "referral_balance": "Numeric(10,2) NOT NULL DEFAULT 0",
         "referral_spent": "Numeric(10,2) NOT NULL DEFAULT 0",
+        "wallet_balance": "Numeric(10,2) NOT NULL DEFAULT 0",
     }
     for name, ddl in users_new.items():
         if name not in ucols:
