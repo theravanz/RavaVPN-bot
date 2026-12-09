@@ -19,9 +19,9 @@ from database import (
 )
 from filters import IsAdmin
 from keyboards import (
-    admin_main_kb, back_kb, confirm_kb, custom_menu_kb, main_menu_keyboard,
-    marketing_kb, plan_kb, prices_menu_kb, trial_kb, tz_kb,
-    user_card_kb, users_menu_kb,
+    admin_main_kb, back_kb, confirm_kb, custom_menu_kb, emoji_kb, logs_kb,
+    main_menu_keyboard, marketing_kb, plan_kb, prices_menu_kb, site_mode_kb,
+    trial_kb, tz_kb, user_card_kb, users_menu_kb,
 )
 
 router = Router()
@@ -42,6 +42,7 @@ class CustomStates(StatesGroup):
     channel = State()
     support = State()
     logs = State()
+    emoji_link = State()
 
 
 class BroadcastStates(StatesGroup):
@@ -371,6 +372,11 @@ async def _render_custom(msg: Message):
     plans = await get_plans()
     prices_lines = "\n".join(f"• {p.name} — {fmt_money(float(p.price))}₽" for p in plans)
     trial = f"включена, {s.trial_days} дн. · бесплатно" if s.trial_enabled else "выключена"
+    site_line = "✅ показывается клиентам" if getattr(s, "site_enabled", True) else "❌ скрыт от клиентов"
+    if getattr(s, "emoji_enabled", False):
+        emoji_line = f"✅ {s.emoji_pack_name or 'включён'}"
+    else:
+        emoji_line = "❌ выключен"
     await _render(
         msg,
         f"⚙️ <b>Кастомизация (конфиг)</b>\n\n"
@@ -378,6 +384,8 @@ async def _render_custom(msg: Message):
         f"💰 Базовые цены:\n{prices_lines}\n"
         f"📱 Устройство: <b>{fmt_money(float(s.device_price_month))}₽/мес</b> · "
         f"<b>{fmt_money(float(s.device_price_day))}₽/день</b>\n"
+        f"🌐 Сайт/мини-апп: <b>{site_line}</b>\n"
+        f"😀 Эмодзи-пак: <b>{emoji_line}</b>\n"
         f"📢 Канал: <b>{s.channel_url or '—'}</b>\n"
         f"👨‍💻 Поддержка: <b>{s.support_url or '—'}</b>\n"
         f"🔔 Уведомления: <b>{('ID ' + s.logs_channel) if s.logs_channel else 'Личные сообщения'}</b>\n"
@@ -1224,10 +1232,11 @@ async def cus_logs(callback: CallbackQuery, state: FSMContext):
     await callback.message.answer(
         f"🔔 <b>Канал уведомлений</b>\n"
         f"Текущая настройка: <b>{current}</b>\n\n"
-        f"Отправьте новый ID канала/группы (например: <code>-100123456789</code>).\n"
+        f"Отправьте ID канала/группы (например: <code>-100123456789</code>).\n"
+        f"Бот должен быть администратором канала с правом публикации сообщений.\n"
         f"Или отправьте <code>0</code>, чтобы получать уведомления в личные сообщения этого бота.\n"
         f"Для удаления отправьте <code>-</code>." + CANCEL_HINT,
-        reply_markup=back_kb("cus:back"),
+        reply_markup=logs_kb(s),
     )
 
 
@@ -1247,6 +1256,210 @@ async def save_logs(message: Message, state: FSMContext):
     await state.clear()
     current = f"ID {val}" if val else "Личные сообщения"
     await _delete_and_confirm(message, f"🔔 Уведомления: <b>{current}</b>")
+
+
+# ---- САЙТ / ЭМОДЗИ ----
+@router.callback_query(F.data == "cus:site")
+async def cus_site(callback: CallbackQuery):
+    await callback.answer()
+    s = await get_settings()
+    status = "✅ включён" if getattr(s, "site_enabled", True) else "❌ выключен"
+    await _render(
+        callback.message,
+        (
+            "🌐 <b>Отображение сайта</b>\n\n"
+            f"Сейчас: <b>{status}</b>\n\n"
+            "Если выключить, клиенты не увидят ни одной ссылки и упоминания "
+            "сайта или мини-приложения. Управление останется в боте, а "
+            "недоступные пока разделы честно покажут «в разработке».\n\n"
+            "Уведомления и покупки продолжают работать."
+        ),
+        site_mode_kb(s),
+    )
+
+
+@router.callback_query(F.data == "cus:site:toggle")
+async def cus_site_toggle(callback: CallbackQuery):
+    async with SessionMaker() as session:
+        s = await session.get(Settings, 1)
+        s.site_enabled = not bool(getattr(s, "site_enabled", True))
+        await session.commit()
+        enabled = s.site_enabled
+    await callback.answer("✅ Сайт включён" if enabled else "❌ Сайт скрыт от клиентов")
+    s = await get_settings()
+    status = "✅ включён" if enabled else "❌ выключен"
+    await _render(
+        callback.message,
+        f"🌐 <b>Отображение сайта</b>\n\nСейчас: <b>{status}</b>",
+        site_mode_kb(s),
+    )
+    # Кнопку Mini App у поля ввода тоже нужно обновить.
+    try:
+        from aiogram.types import MenuButtonDefault, MenuButtonWebApp, WebAppInfo
+        if enabled and settings.miniapp_url:
+            await callback.bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="Приложение",
+                    web_app=WebAppInfo(url=settings.miniapp_url),
+                )
+            )
+        else:
+            await callback.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "cus:emoji")
+async def cus_emoji(callback: CallbackQuery):
+    await callback.answer()
+    s = await get_settings()
+    import emoji as emoji_module
+    enabled, count, name = emoji_module.status()
+    lines = ["😀 <b>Кастомные эмодзи</b>", ""]
+    if enabled and count:
+        lines.append(f"Статус: <b>✅ включены</b> · {count} эмодзи")
+        if name:
+            lines.append(f"Пак: <b>{name}</b>")
+    elif count:
+        lines.append("Статус: <b>❌ выключены</b> (пак загружен)")
+    else:
+        lines.append("Статус: <b>❌ выключены</b>")
+    lines += [
+        "",
+        "Отправьте ссылку вида <code>https://t.me/addemoji/ИмяПака</code>. "
+        "Бот прочитает пак и автоматически заменит эмодзи в сообщениях.",
+        "",
+        "Включать пак может только владелец с Telegram Premium.",
+    ]
+    await _render(callback.message, "\n".join(lines), emoji_kb(s))
+
+
+@router.callback_query(F.data == "cus:emoji:toggle")
+async def cus_emoji_toggle(callback: CallbackQuery, state: FSMContext):
+    import emoji as emoji_module
+    enabled, count, _ = emoji_module.status()
+    if not enabled:
+        if not getattr(callback.from_user, "is_premium", False):
+            await callback.answer(
+                "Кастомные эмодзи доступны только с Telegram Premium",
+                show_alert=True,
+            )
+            return
+        if not count:
+            await callback.answer(
+                "Сначала укажите ссылку на пак эмодзи",
+                show_alert=True,
+            )
+            return
+    async with SessionMaker() as session:
+        s = await session.get(Settings, 1)
+        s.emoji_enabled = not bool(s.emoji_enabled)
+        await session.commit()
+        new_state = s.emoji_enabled
+    await emoji_module.load_from_db()
+    await callback.answer("✅ Эмодзи включены" if new_state else "❌ Эмодзи выключены")
+    await cus_emoji(callback)
+
+
+@router.callback_query(F.data == "cus:emoji:link")
+async def cus_emoji_link(callback: CallbackQuery, state: FSMContext):
+    await _prompt(
+        callback,
+        state,
+        CustomStates.emoji_link,
+        "🔗 Отправьте ссылку на пак кастомных эмодзи:\n\n"
+        "<code>https://t.me/addemoji/MyPack</code>",
+    )
+
+
+async def _save_emoji_pack(bot: Bot, raw: str) -> tuple[bool, str]:
+    import emoji as emoji_module
+    name = emoji_module.parse_pack_name(raw)
+    if not name:
+        return False, "Не похоже на ссылку на пак. Пример: https://t.me/addemoji/MyPack"
+    try:
+        mapping = await emoji_module.fetch_pack(bot, name)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Не удалось прочитать пак: {exc}"
+    if not mapping:
+        return False, "В паке не найдено кастомных эмодзи."
+    async with SessionMaker() as session:
+        s = await session.get(Settings, 1)
+        s.emoji_pack_url = raw.strip()[:256]
+        s.emoji_pack_name = name[:128]
+        s.emoji_map = __import__("json").dumps(mapping, ensure_ascii=False)
+        await session.commit()
+    await emoji_module.load_from_db()
+    return True, f"Пак <b>{name}</b> сохранён: {len(mapping)} эмодзи."
+
+
+@router.message(CustomStates.emoji_link, F.text)
+async def save_emoji_link(message: Message, state: FSMContext):
+    raw = message.text.strip()
+    if raw == "-":
+        await state.clear()
+        return await _after_cancel_input(message)
+    ok, result = await _save_emoji_pack(message.bot, raw)
+    if not ok:
+        await message.answer(f"⚠️ {result}" + CANCEL_HINT)
+        return
+    await state.clear()
+    enabled = False
+    if getattr(message.from_user, "is_premium", False):
+        async with SessionMaker() as session:
+            s = await session.get(Settings, 1)
+            s.emoji_enabled = True
+            enabled = True
+            await session.commit()
+        import emoji as emoji_module
+        await emoji_module.load_from_db()
+    tail = (
+        "Эмодзи включены."
+        if enabled
+        else "Включить можно кнопкой ниже — для этого нужен Telegram Premium."
+    )
+    await _delete_and_confirm(message, f"✅ {result}\n\n{tail}")
+
+
+@router.callback_query(F.data == "cus:emoji:refresh")
+async def cus_emoji_refresh(callback: CallbackQuery):
+    s = await get_settings()
+    if not s.emoji_pack_url:
+        await callback.answer("Пак не задан", show_alert=True)
+        return
+    ok, result = await _save_emoji_pack(callback.bot, s.emoji_pack_url)
+    await callback.answer("Обновлено" if ok else "Ошибка", show_alert=True)
+    if ok:
+        await cus_emoji(callback)
+
+
+@router.callback_query(F.data == "cus:emoji:clear")
+async def cus_emoji_clear(callback: CallbackQuery):
+    import emoji as emoji_module
+    async with SessionMaker() as session:
+        s = await session.get(Settings, 1)
+        s.emoji_enabled = False
+        s.emoji_pack_url = ""
+        s.emoji_pack_name = ""
+        s.emoji_map = None
+        await session.commit()
+    emoji_module.clear_mapping()
+    await callback.answer("🗑 Пак забыт")
+    await cus_emoji(callback)
+
+
+@router.callback_query(F.data == "cus:logs:test")
+async def cus_logs_test(callback: CallbackQuery):
+    from notifications import send_admin
+    ok = await send_admin(
+        callback.bot,
+        "🏓 <b>Тестовое уведомление</b>\n\nКанал логов настроен корректно.",
+        kind="test",
+    )
+    await callback.answer(
+        "✅ Отправлено" if ok else "⚠️ Не удалось отправить",
+        show_alert=True,
+    )
 
 
 # ---- ЧАСОВОЙ ПОЯС ----

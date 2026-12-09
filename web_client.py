@@ -91,6 +91,10 @@ async def web_post(kind: str, path: str, payload: dict) -> str:
 
 
 async def _flush_outbox() -> int:
+    s = await get_settings()
+    if getattr(s, "bot_mode", "hybrid") == "autonomous":
+        return 0
+
     async with SessionMaker() as session:
         events = (await session.scalars(
             select(OutboxEvent).where(OutboxEvent.delivered_at.is_(None)).limit(50)
@@ -132,6 +136,9 @@ async def outbox_worker():
 
 async def fetch_web_stats(tg_id: int) -> dict | None:
     """GET /api/referrals/stats — best-effort, None при недоступности."""
+    s = await get_settings()
+    if not getattr(s, "site_enabled", True):
+        return None
     url = f"{settings.web_api_url}/api/referrals/stats?tgId={tg_id}"
     headers = {"x-bot-secret": settings.telegram_auth_secret}
     try:
@@ -141,4 +148,28 @@ async def fetch_web_stats(tg_id: int) -> dict | None:
                     return await resp.json()
     except Exception as e:
         log.warning("web stats unavailable: %s", e)
+    return None
+
+
+async def fetch_vpn_overview(tg_id: int) -> dict | None:
+    """
+    Данные Remnawave через сайт: срок, лимит устройств, HWID.
+
+    Внутренний запрос по x-bot-secret. Если сайт/панель недоступны —
+    None, фоновые уведомления о новых устройствах просто пропускаются.
+    """
+    if not settings.web_api_url or not settings.telegram_auth_secret:
+        return None
+    url = f"{settings.web_api_url}/api/bot/vpn/overview?tgId={tg_id}"
+    headers = {"x-bot-secret": settings.telegram_auth_secret}
+    try:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=12)
+        ) as session:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    return data.get("overview") if isinstance(data, dict) else None
+    except Exception as e:
+        log.warning("web vpn overview unavailable: %s", e)
     return None

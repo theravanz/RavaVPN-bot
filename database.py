@@ -57,6 +57,21 @@ class Settings(Base):
     # режим работы: autonomous | online | hybrid
     bot_mode: Mapped[str] = mapped_column(String(16), default="hybrid")
 
+    # Отображение сайта/мини-приложения клиентам. Если выключено — бот
+    # нигде не показывает ссылки и упоминания сайта.
+    site_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    site_url: Mapped[str] = mapped_column(String(256), default="")
+
+    # Свой пак кастомных эмодзи (Telegram Premium / custom emoji).
+    emoji_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    emoji_pack_url: Mapped[str] = mapped_column(String(256), default="")
+    emoji_pack_name: Mapped[str] = mapped_column(String(128), default="")
+    emoji_map: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # С какого момента фоновый воркер шлёт уведомления. Ставится при первом
+    # запуске, чтобы не разослать логи по всей старой базе.
+    notifications_since: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
 
 # ========= ТАРИФЫ (теперь в БД — цены правятся из админки) =========
 class Plan(Base):
@@ -245,9 +260,34 @@ class Payment(Base):
     kind: Mapped[str] = mapped_column(String(16))  # "subscription" | "topup"
     order_id: Mapped[str] = mapped_column(String(36), nullable=True)
     platega_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    payment_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="pending")  # pending | paid | failed
     meta: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON: plan_key, etc.
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+
+
+# ========= УВЕДОМЛЕНИЯ / ФОНОВЫЕ ПРОВЕРКИ =========
+class NotificationLog(Base):
+    """Идемпотентность фоновых уведомлений: один ключ — одно сообщение."""
+
+    __tablename__ = "notification_log"
+
+    key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), default="")
+    user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class DeviceSnapshot(Base):
+    """Последний известный список HWID-устройств из Remnawave."""
+
+    __tablename__ = "device_snapshots"
+
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    devices_json: Mapped[str] = mapped_column(Text, default="[]")
+    device_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
 
 
 def _utcnow() -> datetime:
@@ -289,6 +329,13 @@ def _add_missing_columns(sync_conn):
         "device_price_month": "Numeric(10,2) NOT NULL DEFAULT 25",
         "device_price_day": "Numeric(10,2) NOT NULL DEFAULT 1",
         "bot_mode": "VARCHAR(16) NOT NULL DEFAULT 'hybrid'",
+        "site_enabled": "Boolean NOT NULL DEFAULT True",
+        "site_url": "VARCHAR(256) NOT NULL DEFAULT ''",
+        "emoji_enabled": "Boolean NOT NULL DEFAULT False",
+        "emoji_pack_url": "VARCHAR(256) NOT NULL DEFAULT ''",
+        "emoji_pack_name": "VARCHAR(128) NOT NULL DEFAULT ''",
+        "emoji_map": "TEXT NULL",
+        "notifications_since": "TIMESTAMP NULL",
     }
     for name, ddl in settings_new.items():
         if name not in scols:
@@ -299,6 +346,7 @@ def _add_missing_columns(sync_conn):
     payments_new = {
         "order_id": "VARCHAR(36) NULL",
         "platega_id": "VARCHAR(36) NULL",
+        "payment_url": "TEXT NULL",
         "status": "VARCHAR(16) NOT NULL DEFAULT 'pending'",
         "meta": "TEXT NULL",
     }
@@ -337,6 +385,12 @@ async def init_db():
         for data in DEFAULT_MINIAPP_TARIFFS:
             if not await session.get(MiniappTariff, data["key"]):
                 session.add(MiniappTariff(**data))
+        # Точка отсчёта фоновых уведомлений: не спамим по старой базе.
+        # Небольшой запас назад — чтобы не потерять события, записанные
+        # в ту же секунду, что и первый запуск.
+        s = await session.get(Settings, 1)
+        if s and not s.notifications_since:
+            s.notifications_since = _utcnow() - timedelta(minutes=1)
         await session.commit()
 
 
@@ -569,14 +623,17 @@ async def set_promo_redemption(order_id: str, status: str) -> None:
         await session.commit()
 
 
-async def upsert_user(tg_id: int, username: str | None):
+async def upsert_user(tg_id: int, username: str | None) -> bool:
+    """Создать/обновить пользователя. True — пользователь появился впервые."""
     async with SessionMaker() as session:
         user = await session.get(User, tg_id)
-        if not user:
+        created = user is None
+        if created:
             session.add(User(id=tg_id, username=username))
         else:
             user.username = username
         await session.commit()
+        return created
 
 
 async def is_user_banned(tg_id: int) -> bool:
@@ -834,7 +891,7 @@ async def create_payment(
             await session.execute(
                 update(Payment)
                 .where(Payment.order_id == order_id)
-                .values(platega_id=mock_payment_id, status="created")
+                .values(platega_id=mock_payment_id, status="created", payment_url=mock_url)
             )
             await session.commit()
 
@@ -891,7 +948,11 @@ async def create_payment(
                         await db_session.execute(
                             update(Payment)
                             .where(Payment.order_id == order_id)
-                            .values(platega_id=transaction_id, status="created")
+                            .values(
+                                platega_id=transaction_id,
+                                status="created",
+                                payment_url=payment_url,
+                            )
                         )
                         await db_session.commit()
 
@@ -967,3 +1028,134 @@ async def _notify_web_payment_created(
                 pass
     except Exception as exc:  # noqa: BLE001
         log.warning("web payment notify failed: %s", exc)
+
+
+# ========= УВЕДОМЛЕНИЯ: БАЗОВЫЕ ХЕЛПЕРЫ =========
+
+async def get_notifications_since() -> datetime | None:
+    async with SessionMaker() as session:
+        s = await session.get(Settings, 1)
+        return s.notifications_since if s else None
+
+
+async def is_notified(key: str) -> bool:
+    async with SessionMaker() as session:
+        return await session.get(NotificationLog, key) is not None
+
+
+async def mark_notified(key: str, kind: str = "", user_id: int | None = None) -> bool:
+    """Атомарно фиксирует отправку. False — ключ уже был."""
+    async with SessionMaker() as session:
+        if await session.get(NotificationLog, key):
+            return False
+        session.add(NotificationLog(key=key[:160], kind=kind[:32], user_id=user_id))
+        try:
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            return False
+    return True
+
+
+async def latest_user_subscription(tg_id: int) -> Subscription | None:
+    async with SessionMaker() as session:
+        return (
+            await session.scalars(
+                select(Subscription)
+                .where(Subscription.user_id == tg_id)
+                .order_by(Subscription.expires_at.desc())
+                .limit(1)
+            )
+        ).first()
+
+
+async def latest_paid_meta(tg_id: int) -> dict:
+    """Мета последнего оплаченного платежа (plan_id, devices, traffic_gb и т.д.)."""
+    async with SessionMaker() as session:
+        row = (
+            await session.scalars(
+                select(Payment)
+                .where(Payment.user_id == tg_id, Payment.status == "paid")
+                .order_by(Payment.created_at.desc())
+                .limit(1)
+            )
+        ).first()
+    if not row or not row.meta:
+        return {}
+    try:
+        return json.loads(row.meta)
+    except Exception:
+        return {}
+
+
+async def user_wallet_balance(tg_id: int) -> float:
+    async with SessionMaker() as session:
+        u = await session.get(User, tg_id)
+        return float(u.wallet_balance or 0) if u else 0.0
+
+
+async def users_with_soon_expiring(now: datetime, horizon: datetime, limit: int = 200) -> list[User]:
+    async with SessionMaker() as session:
+        uid_rows = (
+            await session.scalars(
+                select(Subscription.user_id)
+                .where(
+                    Subscription.status == "active",
+                    Subscription.expires_at > now - timedelta(days=1),
+                    Subscription.expires_at <= horizon,
+                )
+                .distinct()
+                .limit(limit)
+            )
+        ).all()
+        if not uid_rows:
+            return []
+        return list(
+            (await session.scalars(select(User).where(User.id.in_(uid_rows)))).all()
+        )
+
+
+async def active_subscription_users(limit: int = 100) -> list[User]:
+    """Пользователи с активной подпиской — для проверки устройств."""
+    async with SessionMaker() as session:
+        uid_rows = (
+            await session.scalars(
+                select(Subscription.user_id)
+                .where(
+                    Subscription.status == "active",
+                    Subscription.expires_at > _utcnow(),
+                )
+                .distinct()
+                .limit(limit)
+            )
+        ).all()
+        if not uid_rows:
+            return []
+        return list(
+            (await session.scalars(select(User).where(User.id.in_(uid_rows)))).all()
+        )
+
+
+async def get_device_snapshot(tg_id: int) -> DeviceSnapshot | None:
+    async with SessionMaker() as session:
+        return await session.get(DeviceSnapshot, tg_id)
+
+
+async def save_device_snapshot(tg_id: int, devices: list[dict], limit: int | None) -> None:
+    async with SessionMaker() as session:
+        snap = await session.get(DeviceSnapshot, tg_id)
+        payload = json.dumps(devices, ensure_ascii=False)
+        if snap:
+            snap.devices_json = payload
+            snap.device_limit = limit
+            snap.checked_at = _utcnow()
+        else:
+            session.add(
+                DeviceSnapshot(
+                    user_id=tg_id,
+                    devices_json=payload,
+                    device_limit=limit,
+                    checked_at=_utcnow(),
+                )
+            )
+        await session.commit()

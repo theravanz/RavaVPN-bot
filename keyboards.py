@@ -11,14 +11,15 @@ MODE_ASSISTANT = "assistant"  # бот — только помощник сай�
 
 def main_menu_keyboard(s: Settings):
     kb = InlineKeyboardBuilder()
+    show_site = bool(getattr(s, "site_enabled", True))
 
-    if bot_settings.miniapp_url:
+    if show_site and bot_settings.miniapp_url:
         # Первая кнопка — запуск мини-приложения (личный кабинет в Telegram)
         kb.button(text="🚀 Открыть приложение", web_app=WebAppInfo(url=bot_settings.miniapp_url))
 
-    if getattr(s, "bot_mode", "hybrid") == MODE_ASSISTANT:
+    if show_site and getattr(s, "bot_mode", "hybrid") == MODE_ASSISTANT:
         # режим «помощник сайту»: вся функциональность — на сайте
-        kb.button(text="🌐 Открыть личный кабинет", url=_site_url())
+        kb.button(text="🌐 Открыть личный кабинет", url=_site_url(s))
         kb.button(text="ℹ️ INFO", callback_data="menu:info")
         kb.adjust(1)
         return kb.as_markup()
@@ -35,8 +36,12 @@ def main_menu_keyboard(s: Settings):
     return kb.as_markup()
 
 
-def _site_url() -> str:
+def _site_url(s: Settings | None = None) -> str:
     from config import settings
+    if s is not None:
+        custom = (getattr(s, "site_url", "") or "").strip()
+        if custom:
+            return custom if custom.startswith("http") else f"https://{custom}"
     url = settings.web_api_url
     if "localhost" in url:
         return "https://ravavpn.vercel.app"
@@ -74,6 +79,17 @@ def custom_menu_kb(s: Settings):
     kb.button(text="💰 Изменить цену", callback_data="cus:prices")
     kb.button(text="🛒 Тарифы мини-аппа", callback_data="cus:ma")
     kb.button(text="🎁 Промокоды", callback_data="cus:promos")
+    kb.button(
+        text=f"🌐 Сайт для клиентов: {'✅ вкл' if getattr(s, 'site_enabled', True) else '❌ выкл'}",
+        callback_data="cus:site",
+    )
+    kb.button(
+        text=(
+            f"😀 Эмодзи-пак: "
+            f"{'✅ ' + str(getattr(s, 'emoji_pack_name', '') or 'вкл') if getattr(s, 'emoji_enabled', False) else '❌ выкл'}"
+        ),
+        callback_data="cus:emoji",
+    )
     kb.button(text="🧩 Главное меню", callback_data="cus:stub")
     kb.button(text="🔗 Ссылка подписки", callback_data="cus:stub")
     kb.button(
@@ -87,7 +103,8 @@ def custom_menu_kb(s: Settings):
         callback_data="cus:stub",
     )
     kb.button(text="👨‍💻 Изменить техподдержку", callback_data="cus:support")
-    kb.button(text="🔔 Канал уведомлений", callback_data="cus:logs")
+    logs_label = f"ID {s.logs_channel}" if s.logs_channel else "ЛС владельцу"
+    kb.button(text=f"🔔 Логи: {logs_label}", callback_data="cus:logs")
     kb.button(text="🕓 Часовой пояс", callback_data="cus:tz")
     kb.button(
         text=f"🖼 Картинка главного меню: {'✅ есть' if s.main_menu_photo_id else '❌ нет'}",
@@ -184,5 +201,44 @@ def plan_kb(plans):
     for p in plans:
         kb.button(text=f"⏰ {p.name}", callback_data=f"usr:plan:{p.key}")
     kb.button(text="❌ Отмена", callback_data="usr:menu")
+    kb.adjust(1)
+    return kb.as_markup()
+
+def site_mode_kb(s: Settings):
+    kb = InlineKeyboardBuilder()
+    enabled = bool(getattr(s, "site_enabled", True))
+    kb.button(
+        text="❌ Выключить сайт для клиентов" if enabled else "✅ Включить сайт для клиентов",
+        callback_data="cus:site:toggle",
+    )
+    kb.button(text="⬅️ Назад", callback_data="cus:back")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def emoji_kb(s: Settings):
+    kb = InlineKeyboardBuilder()
+    enabled = bool(getattr(s, "emoji_enabled", False))
+    has_map = bool(getattr(s, "emoji_map", None))
+    kb.button(
+        text="❌ Выключить эмодзи" if enabled else "✅ Включить эмодзи",
+        callback_data="cus:emoji:toggle",
+    )
+    kb.button(
+        text="🔗 Указать ссылку на пак" if not has_map else "🔗 Заменить пак",
+        callback_data="cus:emoji:link",
+    )
+    if has_map:
+        kb.button(text="🔄 Обновить из Telegram", callback_data="cus:emoji:refresh")
+        kb.button(text="🗑 Забыть пак", callback_data="cus:emoji:clear")
+    kb.button(text="⬅️ Назад", callback_data="cus:back")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def logs_kb(s: Settings):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🏓 Отправить тестовый лог", callback_data="cus:logs:test")
+    kb.button(text="⬅️ Назад", callback_data="cus:back")
     kb.adjust(1)
     return kb.as_markup()
