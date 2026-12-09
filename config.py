@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     )
 
     bot_token: str
+    mirror_bot_tokens: str = ""
     admin_ids: str = ""
     database_url: str = "sqlite+aiosqlite:///./bot.db"
     web_api_url: str = "http://localhost:3000"
@@ -36,3 +37,8 @@ def get_admin_ids() -> list[int]:
     if not settings.admin_ids:
         return []
     return [int(x.strip()) for x in settings.admin_ids.split(",") if x.strip()]
+
+def get_mirror_tokens() -> list[str]:
+    if not settings.mirror_bot_tokens:
+        return []
+    return [x.strip() for x in settings.mirror_bot_tokens.split(",") if x.strip()]
