@@ -50,6 +50,7 @@ def _make_bot(token: str) -> Bot:
 bot = _make_bot(BOT_TOKEN)
 mirror_bots = [_make_bot(t) for t in get_mirror_tokens() if t != BOT_TOKEN]
 all_bots = [bot, *mirror_bots]
+BOT_META: dict[int, tuple[str, str]] = {}
 
 dp = Dispatcher()
 
@@ -85,6 +86,11 @@ async def on_startup(bot: Bot):
     s = await get_settings()
     site_on = bool(getattr(s, "site_enabled", True))
     for target_bot in all_bots:
+        try:
+            me = await target_bot.get_me()
+            BOT_META[target_bot.id] = (me.first_name or "", me.username or "")
+        except Exception as e:  # noqa: BLE001
+            logging.warning(f"Не удалось получить get_me для бота {target_bot.id}: {e}")
         if site_on and settings.miniapp_url:
             try:
                 await target_bot.set_chat_menu_button(
