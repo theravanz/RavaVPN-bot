@@ -10,13 +10,15 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
-from aiogram.types import LinkPreviewOptions, MenuButtonWebApp, WebAppInfo
+from aiogram.types import LinkPreviewOptions, MenuButtonDefault, MenuButtonWebApp, WebAppInfo
 
-from database import init_db
+from database import init_db, get_settings
 from web_client import outbox_worker
 from handlers_admin import router as admin_router
 from handlers_user import router as user_router
 from config import settings
+from emoji import EmojiMiddleware, load_from_db as load_emoji
+from workers import notification_worker
 
 load_dotenv()   # ← подхватит .env, если он есть; на Render молча пропустит
 
@@ -41,10 +43,22 @@ bot = Bot(
     )
 )
 
+# Кастомные эмодзи: middleware подменяет эмодзи в исходящем text/caption.
+bot.session.middleware(EmojiMiddleware())
+
 dp = Dispatcher()
 
 dp.include_router(admin_router)
 dp.include_router(user_router)
+
+# Сильные ссылки на фоновые задачи: иначе event loop может собрать их GC.
+_bg_tasks: set[asyncio.Task] = set()
+
+
+def _spawn(coro) -> None:
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
 
 
 # ========= STARTUP (срабатывает в обоих режимах) =========
@@ -53,11 +67,19 @@ async def on_startup(bot: Bot):
     await init_db()
     logging.info("🗄 БД готова")
 
-    # фоновая доставка outbox-событий на сайт (не блокирует запуск)
-    asyncio.create_task(outbox_worker())
+    # Кастомные эмодзи из БД (если включены).
+    await load_emoji()
 
-    # Кнопка меню (слева от поля ввода) открывает Telegram Mini App
-    if settings.miniapp_url:
+    # фоновая доставка outbox-событий на сайт (не блокирует запуск)
+    _spawn(outbox_worker())
+
+    # Фоновые уведомления: покупки, пополнения, сроки, устройства.
+    _spawn(notification_worker(bot))
+
+    # Кнопка меню (слева от поля ввода) открывает Telegram Mini App.
+    s = await get_settings()
+    site_on = bool(getattr(s, "site_enabled", True))
+    if site_on and settings.miniapp_url:
         try:
             await bot.set_chat_menu_button(
                 menu_button=MenuButtonWebApp(
@@ -68,6 +90,12 @@ async def on_startup(bot: Bot):
             logging.info(f"✅ Mini App: {settings.miniapp_url}")
         except Exception as e:  # noqa: BLE001
             logging.warning(f"Не удалось установить кнопку Mini App: {e}")
+    else:
+        try:
+            await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+            logging.info("🌐 Сайт выключен — кнопка Mini App убрана")
+        except Exception as e:  # noqa: BLE001
+            logging.warning(f"Не удалось убрать кнопку Mini App: {e}")
 
     if WEBHOOK_URL:
         await bot.set_webhook(

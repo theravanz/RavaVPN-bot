@@ -5,7 +5,7 @@ from aiogram import Router, F
 from aiogram.filters import CommandStart, CommandObject, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import CallbackQuery, Message, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from config import settings
@@ -18,6 +18,15 @@ from database import (
 from keyboards import main_menu_keyboard
 from texts import get_main_menu_text, get_stub_text
 from web_client import fetch_web_stats, web_post
+from notifications import (
+    build_purchase_text,
+    miniapp_url,
+    send_admin,
+    site_visible,
+    subscription_kb,
+    build_payment_admin,
+)
+from workers import log_new_user
 
 router = Router()
 
@@ -52,11 +61,13 @@ def _back_to_menu_kb():
 async def _assistant_guard(callback: CallbackQuery) -> bool:
     """В режиме «помощник сайту» эти разделы доступны только на сайте."""
     s = await get_settings()
+    if not site_visible(s):
+        return False
     if getattr(s, "bot_mode", "hybrid") != "assistant":
         return False
     kb = InlineKeyboardBuilder()
     from keyboards import _site_url
-    kb.button(text="🌐 Открыть на сайте", url=_site_url())
+    kb.button(text="🌐 Открыть на сайте", url=_site_url(s))
     kb.adjust(1)
     await callback.message.answer(
         text=(
@@ -109,7 +120,8 @@ async def send_main_menu(message: Message):
 @router.message(CommandStart())
 async def cmd_start(message: Message, command: CommandObject = None):
     args = command.args if command else None
-    if args and AUTH_CODE_RE.match(args):
+    s = await get_settings()
+    if args and AUTH_CODE_RE.match(args) and site_visible(s):
         # payload — код авторизации на сайте (24 hex)
         kb = InlineKeyboardBuilder()
         kb.button(text="✅ Да, войти", callback_data=f"auth:yes:{args}")
@@ -122,7 +134,13 @@ async def cmd_start(message: Message, command: CommandObject = None):
         )
         return
 
-    await upsert_user(message.from_user.id, message.from_user.username)
+    created = await upsert_user(message.from_user.id, message.from_user.username)
+    if created:
+        await log_new_user(
+            message.bot,
+            message.from_user.id,
+            message.from_user.username,
+        )
 
     if args and args.startswith("ref_"):
         await handle_referral_start(message, args)
@@ -161,9 +179,10 @@ async def referral_menu(callback: CallbackQuery):
     if await _assistant_guard(callback):
         return
     tg_id = callback.from_user.id
+    s = await get_settings()
 
     # Единый источник истины — сайт: берём его код, локальный только как запасной
-    stats = await fetch_web_stats(tg_id)
+    stats = await fetch_web_stats(tg_id) if site_visible(s) else None
     if stats:
         code = stats["refCode"]
         # сохраняем сайт-код в локальное зеркало, чтобы он же ушёл в пригласительные события
@@ -186,7 +205,7 @@ async def referral_menu(callback: CallbackQuery):
         balance = stats["balance"] / 100
         invited_note = f"\n👥 Приглашено: <b>{stats['invited']}</b> · оплатили: <b>{stats['connected']}</b>"
     else:
-        invited_note = "\n👥 Статистика появится, когда сайт будет на связи."
+        invited_note = "\n👥 Статистика приглашённых появится позже."
 
     await _swap(
         callback,
@@ -246,16 +265,14 @@ async def subscribe_menu(callback: CallbackQuery, state: FSMContext):
         days_left = max(delta.days, 0)
         hours_left = delta.seconds // 3600 if delta.total_seconds() > 0 else 0
 
-        auto_renew_text = "🟢 Включено"  # можно добавить поле в модель
-        next_charge_date = sub.expires_at.strftime("%d.%m.%Y")
-
         # Берём название проекта из настроек
         s = await get_settings()
         project_name = s.bot_name if s and s.bot_name else "RavaVPN"
-        # Используем web_app_url если задан, иначе не показываем кнопку подключения
+        app = miniapp_url(s)
+        site = settings.web_app_url if site_visible(s) and settings.web_app_url else None
         connect_url = (
-            f"{settings.web_app_url}/connect?user={callback.from_user.id}"
-            if settings.web_app_url else None
+            f"{site.rstrip('/')}/connect?user={callback.from_user.id}"
+            if site else None
         )
         price = plan_obj.price if plan_obj else 250
 
@@ -263,18 +280,28 @@ async def subscribe_menu(callback: CallbackQuery, state: FSMContext):
             f"💳 <b>Подписка {project_name}</b>\n\n"
             f"ℹ️ Статус: 🟢 <b>Активна</b>\n"
             f"🕓 Осталось: <b>{days_left} дн. {hours_left} ч.</b>\n"
-            f"💻 Можно подключить до: <b>3 устройств</b>\n"
-            f"🔄 Автопродление: {auto_renew_text}\n\n"
-            f"⚠️ Списание {price:,.0f} ₽ произойдёт <b>{next_charge_date}</b> 00:01.\n"
-            "Если оплата не пройдёт, подписка будет приостановлена."
+            f"💻 Лимит устройств: <b>{sub.devices}</b>\n"
+            f"📅 Действует до: <b>{sub.expires_at:%d.%m.%Y}</b>\n\n"
+            f"⚠️ Продление — <b>{price:,.0f} ₽</b> за период. "
+            "Если не продлить, подписка будет приостановлена."
         )
+        if not app and not site:
+            text += (
+                "\n\n<i>Управление устройствами в боте пока в разработке — "
+                "кнопка ниже сообщит об этом.</i>"
+            )
 
         kb = InlineKeyboardBuilder()
-        if connect_url:
+        if app:
+            kb.button(text="🚀 Открыть приложение", web_app=WebAppInfo(url=app))
+            kb.button(text="🛠 Управление устройствами", web_app=WebAppInfo(url=f"{app}/devices"))
+        elif connect_url:
             kb.button(text="🔗 Подключиться", url=connect_url)
-        kb.button(text="📋 Скопировать ссылку", callback_data=f"copy:connect:{callback.from_user.id}")
+        if connect_url:
+            kb.button(text="📋 Скопировать ссылку", callback_data=f"copy:connect:{callback.from_user.id}")
         kb.button(text="🎁 Подарить подписку", callback_data="menu:gifts")
-        kb.button(text="🛠 Управление устройствами", callback_data="menu:devices")
+        if not app:
+            kb.button(text="🛠 Управление устройствами", callback_data="menu:devices")
         kb.button(text="🔁 Продлить", callback_data="menu:renew")
         kb.button(text="🔄 Автопродление", callback_data="menu:autorenew")
         kb.button(text="⬅️ Назад", callback_data="menu:main")
@@ -557,6 +584,7 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
                     "devices": n,
                     "is_gift": is_gift,
                     "buyer_id": callback.from_user.id,
+                    "payment_method": pid or "sbp",
                     **({"promo_code": promo_obj.code} if promo_obj else {}),
                     # безлимитный промокод: null в traffic_gb = без лимита
                     **(
@@ -630,8 +658,9 @@ async def buy_verify(callback: CallbackQuery, state: FSMContext):
         return
 
     if payment.status == "paid" or payment.status == "created":
+        was_created = payment.status == "created"
         # Для мока: сразу переводим в paid
-        if payment.status == "created":
+        if was_created:
             async with SessionMaker() as session:
                 await session.execute(
                     update(Payment)
@@ -658,59 +687,62 @@ async def buy_verify(callback: CallbackQuery, state: FSMContext):
         plan_obj = await get_plan(plan_key)
         days = plan_obj.days if plan_obj else 30
 
-        # Создаём подписку, если её ещё нет
-        async with SessionMaker() as session:
-            existing = await session.execute(
-                select(Subscription).where(
-                    Subscription.user_id == callback.from_user.id,
-                    Subscription.status == "active",
-                )
+        # Создаём подписку только один раз и только по «мок»-платежу бота:
+        # реальные платежи сайта уже активируют подписку в вебхуке.
+        from database import mark_notified
+        apply_subscription = False
+        if was_created:
+            apply_subscription = await mark_notified(
+                f"payment_applied:{payment.id}",
+                "subscription",
+                callback.from_user.id,
             )
-            if not existing.scalar_one_or_none():
+        if apply_subscription:
+            async with SessionMaker() as session:
+                existing = await session.execute(
+                    select(Subscription)
+                    .where(
+                        Subscription.user_id == callback.from_user.id,
+                        Subscription.status != "cancelled",
+                        Subscription.expires_at > datetime.utcnow(),
+                    )
+                    .order_by(Subscription.expires_at.desc())
+                    .limit(1)
+                )
+                current = existing.scalar_one_or_none()
+                base = max(datetime.utcnow(), current.expires_at) if current else datetime.utcnow()
                 session.add(Subscription(
                     user_id=callback.from_user.id,
                     plan=plan_key,
                     status="active",
                     devices=int(devices_limit or 3),
                     started_at=datetime.utcnow(),
-                    expires_at=datetime.utcnow() + timedelta(days=days),
+                    expires_at=base + timedelta(days=days),
                 ))
                 await session.commit()
 
-        # Формируем красивое сообщение об успехе
+        # Уведомление об активации: сайт — только если он включён.
         s = await get_settings()
-        project_name = s.bot_name if s and s.bot_name else "RavaVPN"
-        # Используем web_app_url если задан, иначе не показываем кнопку/ссылку подключения
-        connect_url = (
-            f"{settings.web_app_url}/connect?user={callback.from_user.id}"
-            if settings.web_app_url else None
-        )
-        expires_at = datetime.utcnow() + timedelta(days=days)
+        text = await build_purchase_text(callback.from_user.id, float(payment.amount))
+        kb = subscription_kb(s)
+        await callback.message.answer(text=text, reply_markup=kb, parse_mode="HTML")
 
-        connect_line = (
-            f"🔗 <b>Ссылка на подключение:</b>\n<code>{connect_url}</code>\n\n"
-            if connect_url else ""
-        )
-        text = (
-            "✅ <b>Платёж подтверждён!</b>\n"
-            f"🎉 <b>Подписка {project_name} успешно активирована</b>\n\n"
-            + connect_line
-            + f"📱 <b>Лимит устройств:</b> {devices_limit}\n"
-            f"📅 <b>Действует до:</b> {expires_at.strftime('%d.%m.%Y')}"
-        )
-
-        kb = InlineKeyboardBuilder()
-        if connect_url:
-            kb.button(text="🔗 Подключиться", url=connect_url)
-        kb.button(text="📤 Поделиться", callback_data=f"share:sub:{callback.from_user.id}")
-        kb.button(text="🛠 Управлять устройствами", callback_data="menu:devices")
-        kb.adjust(1)
-
-        await callback.message.answer(
-            text=text,
-            reply_markup=kb.as_markup(),
-            parse_mode="HTML"
-        )
+        # Лог владельцу (воркер тоже увидит платёж, поэтому ключ общий).
+        from database import mark_notified
+        if await mark_notified(f"payment_paid:{payment.id}", "payment_paid", callback.from_user.id):
+            from database import get_user
+            user = await get_user(callback.from_user.id)
+            plan_label = plan_obj.name if plan_obj else plan_key
+            await send_admin(
+                callback.bot,
+                build_payment_admin(
+                    user,
+                    amount=float(payment.amount),
+                    kind="subscription",
+                    plan_label=plan_label,
+                ),
+                kind="purchase",
+            )
     elif payment.status == "pending":
         await callback.message.answer(
             text="⏳ Платёж ещё не подтверждён. Подождите пару секунд и попробуйте снова.",
@@ -754,15 +786,27 @@ async def info_menu(callback: CallbackQuery):
     await callback.answer()
     s = await get_settings()
     kb = InlineKeyboardBuilder()
+    app = miniapp_url(s)
     web = settings.web_api_url if settings.web_api_url.startswith("http") else None
-    if web and "localhost" not in web:
+    if app:
+        kb.button(text="🚀 Открыть приложение", web_app=WebAppInfo(url=app))
+    elif web and "localhost" not in web and site_visible(s):
         kb.button(text="🌐 Личный кабинет на сайте", url=web)
-    kb.button(text=f"💬 {TG_SUPPORT_LABEL}", url=TG_SUPPORT_URL)
+    kb.button(text=f"💬 {TG_SUPPORT_LABEL}", url=s.support_url or TG_SUPPORT_URL)
     kb.adjust(1)
     trial_line = (
         f"• Пробный период — {s.trial_days} дн. бесплатно, без привязки карты\n"
         if s.trial_enabled
         else ""
+    )
+    site_block = (
+        "🔐 <b>Кабинет на сайте</b> — управление устройствами, рефералы, история и подарки. "
+        "Войти можно через этого бота в один клик.\n\n"
+        if site_visible(s) and (app or web)
+        else (
+            "🛠 <b>Управление</b> — через меню бота. Часть разделов "
+            "(например, устройства) пока в разработке.\n\n"
+        )
     )
     await callback.message.answer(
         text=(
@@ -774,16 +818,78 @@ async def info_menu(callback: CallbackQuery):
             f"{trial_line}"
             "• До 10 устройств в одной подписке\n"
             "• Партнёрская программа — 40% с платежей приглашённых\n\n"
-            "🔐 <b>Кабинет на сайте</b> — управление устройствами, рефералы, история и подарки. "
-            "Войти можно через этого бота в один клик.\n\n"
-            f"💬 Вопросы — в поддержку: {TG_SUPPORT_URL}"
+            f"{site_block}"
+            f"💬 Вопросы — в поддержку: {s.support_url or TG_SUPPORT_URL}"
         ),
         reply_markup=kb.as_markup(),
     )
 
 
+# ========= УСТРОЙСТВА =========
+
+@router.callback_query(F.data == "menu:devices")
+async def devices_menu(callback: CallbackQuery):
+    """Список устройств. В no-site режиме удаление честно «в разработке»."""
+    await callback.answer()
+    s = await get_settings()
+    app = miniapp_url(s)
+    kb = InlineKeyboardBuilder()
+
+    if app:
+        kb.button(text="🛠 Управление устройствами", web_app=WebAppInfo(url=f"{app}/devices"))
+
+    from web_client import fetch_vpn_overview
+    overview = await fetch_vpn_overview(callback.from_user.id)
+    configured = bool(overview and overview.get("configured") and overview.get("linked"))
+    devices = (overview or {}).get("devices") or {}
+    items = devices.get("items") or []
+    limit = devices.get("limit")
+
+    if configured:
+        lines = ["📱 <b>Мои устройства</b>", ""]
+        if items:
+            for index, device in enumerate(items, 1):
+                name = device.get("deviceModel") or device.get("platform") or "Устройство"
+                lines.append(f"{index}. <b>{name}</b>")
+        else:
+            lines.append("Пока не подключено ни одного устройства.")
+        if limit:
+            lines.append("")
+            lines.append(f"👥 Занято: <b>{len(items)} из {limit}</b>")
+        text = "\n".join(lines)
+    else:
+        text = (
+            "📱 <b>Мои устройства</b>\n\n"
+            "Управление устройствами в боте пока <b>в разработке</b>."
+        )
+
+    if not app:
+        if items:
+            for index, device in enumerate(items[:8], 1):
+                hwid = str(device.get("hwid") or index)
+                kb.button(
+                    text=f"🗑 Удалить устройство {index}",
+                    callback_data=f"dev:remove:{hwid[:40]}",
+                )
+        kb.button(text="⬅️ Назад", callback_data="menu:main")
+    kb.adjust(1)
+    await _swap(callback, text=text, kb=kb.as_markup())
+
+
+@router.callback_query(F.data.startswith("dev:"))
+async def devices_stub(callback: CallbackQuery):
+    await callback.answer(
+        "Удаление устройств в боте пока в разработке",
+        show_alert=True,
+    )
+
+
 @router.callback_query(F.data.startswith("auth:"))
 async def handle_auth_callback(callback: CallbackQuery):
+    s = await get_settings()
+    if not site_visible(s):
+        await callback.answer("Функция временно недоступна", show_alert=True)
+        return
     parts = callback.data.split(":", 2)
     if len(parts) < 3:
         await callback.answer("Неверные данные", show_alert=True)
