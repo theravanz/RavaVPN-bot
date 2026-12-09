@@ -16,7 +16,7 @@ from database import (
     set_promo_redemption, upsert_user, validate_promo,
 )
 from keyboards import main_menu_keyboard
-from texts import get_main_menu_text, get_stub_text
+from texts import get_brand, get_main_menu_text, get_stub_text
 from web_client import fetch_web_stats, web_post
 from notifications import (
     build_purchase_text,
@@ -107,14 +107,14 @@ async def send_main_menu(message: Message):
         try:
             await message.answer_photo(
                 photo=s.main_menu_photo_id,
-                caption=get_main_menu_text(s),
+                caption=get_main_menu_text(s, getattr(locals().get("message"), "bot", None) or getattr(locals().get("callback"), "bot", None)),
                 reply_markup=kb,
             )
             return
         except Exception:
             pass
 
-    await message.answer(text=get_main_menu_text(s), reply_markup=kb)
+    await message.answer(text=get_main_menu_text(s, getattr(locals().get("message"), "bot", None) or getattr(locals().get("callback"), "bot", None)), reply_markup=kb)
 
 
 @router.message(CommandStart())
@@ -129,7 +129,7 @@ async def cmd_start(message: Message, command: CommandObject = None):
         kb.adjust(2)
 
         await message.answer(
-            text=f"🔐 <b>Подтвердите авторизацию на сайте</b>\n\nКод входа: <code>{args[:8]}...</code>\n\nВы запрашивали вход в RavaVPN?",
+            text=f"🔐 <b>Подтвердите авторизацию на сайте</b>\n\nКод входа: <code>{args[:8]}...</code>\n\nВы запрашивали вход в {get_brand(message.bot, s)[0]}?",
             reply_markup=kb.as_markup(),
         )
         return
@@ -167,7 +167,7 @@ async def handle_referral_start(message: Message, ref_code: str):
         )
         await message.answer(
             f"🎉 Вас пригласил <b>{('@' + inviter.username) if inviter.username else 'друг'}</b>! "
-            "Приятного пользования RavaVPN."
+            f"Приятного пользования {get_brand(callback.bot, await get_settings())[0]}."
         )
     # повторный переход по чужой ссылке — просто игнорируем (уже приглашён)
 
@@ -195,7 +195,7 @@ async def referral_menu(callback: CallbackQuery):
     else:
         code = await ensure_referral_code(tg_id, callback.from_user.username)
 
-    bot_link = f"https://t.me/{settings.bot_username}?start={code}"
+    bot_link = f"https://t.me/{get_brand(callback.bot, s)[1]}?start={code}"
     u = await get_user(tg_id)
 
     balance = float(u.referral_balance or 0) if u else 0.0
@@ -267,7 +267,7 @@ async def subscribe_menu(callback: CallbackQuery, state: FSMContext):
 
         # Берём название проекта из настроек
         s = await get_settings()
-        project_name = s.bot_name if s and s.bot_name else "RavaVPN"
+        project_name = get_brand(callback.bot, s)[0]
         app = miniapp_url(s)
         site = settings.web_app_url if site_visible(s) and settings.web_app_url else None
         connect_url = (
@@ -811,7 +811,7 @@ async def info_menu(callback: CallbackQuery):
     await callback.message.answer(
         text=(
             "ℹ️ <b>INFO</b>\n\n"
-            f"{s.bot_name} — {s.bot_tagline}.\n\n"
+            f"{get_brand(callback.bot, s)[0]} — {s.bot_tagline}.\n\n"
             "⚡️ <b>Что важно знать:</b>\n"
             "• Трафик — <b>безлимитный</b> на всех тарифах\n"
             "• Подписка — от одного месяца, чем дольше срок, тем выгоднее\n"
