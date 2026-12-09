@@ -16,7 +16,7 @@ from database import init_db, get_settings
 from web_client import outbox_worker
 from handlers_admin import router as admin_router
 from handlers_user import router as user_router
-from config import settings
+from config import settings, get_mirror_tokens
 from emoji import EmojiMiddleware, load_from_db as load_emoji
 from workers import notification_worker
 
@@ -35,16 +35,21 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN не задан — добавь в переменные окружения")
 
 # ========= ИНИЦИАЛИЗАЦИЯ =========
-bot = Bot(
-    token=BOT_TOKEN, 
-    default=DefaultBotProperties(
-        parse_mode=ParseMode.HTML,   
-        link_preview=LinkPreviewOptions(is_disabled=True)
+def _make_bot(token: str) -> Bot:
+    b = Bot(
+        token=token,
+        default=DefaultBotProperties(
+            parse_mode=ParseMode.HTML,
+            link_preview=LinkPreviewOptions(is_disabled=True),
+        ),
     )
-)
+    b.session.middleware(EmojiMiddleware())
+    return b
 
-# Кастомные эмодзи: middleware подменяет эмодзи в исходящем text/caption.
-bot.session.middleware(EmojiMiddleware())
+
+bot = _make_bot(BOT_TOKEN)
+mirror_bots = [_make_bot(t) for t in get_mirror_tokens() if t != BOT_TOKEN]
+all_bots = [bot, *mirror_bots]
 
 dp = Dispatcher()
 
@@ -76,26 +81,26 @@ async def on_startup(bot: Bot):
     # Фоновые уведомления: покупки, пополнения, сроки, устройства.
     _spawn(notification_worker(bot))
 
-    # Кнопка меню (слева от поля ввода) открывает Telegram Mini App.
+    # Кнопка меню (слева от поля ввода) открывает Telegram Mini App на всех ботах.
     s = await get_settings()
     site_on = bool(getattr(s, "site_enabled", True))
-    if site_on and settings.miniapp_url:
-        try:
-            await bot.set_chat_menu_button(
-                menu_button=MenuButtonWebApp(
-                    text="Приложение",
-                    web_app=WebAppInfo(url=settings.miniapp_url),
+    for target_bot in all_bots:
+        if site_on and settings.miniapp_url:
+            try:
+                await target_bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(
+                        text="Приложение",
+                        web_app=WebAppInfo(url=settings.miniapp_url),
+                    )
                 )
-            )
-            logging.info(f"✅ Mini App: {settings.miniapp_url}")
-        except Exception as e:  # noqa: BLE001
-            logging.warning(f"Не удалось установить кнопку Mini App: {e}")
-    else:
-        try:
-            await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
-            logging.info("🌐 Сайт выключен — кнопка Mini App убрана")
-        except Exception as e:  # noqa: BLE001
-            logging.warning(f"Не удалось убрать кнопку Mini App: {e}")
+            except Exception as e:  # noqa: BLE001
+                logging.warning(f"Не удалось установить кнопку Mini App: {e}")
+        else:
+            try:
+                await target_bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+            except Exception as e:  # noqa: BLE001
+                logging.warning(f"Не удалось убрать кнопку Mini App: {e}")
+    logging.info(f"✅ Ботов в пуле: {len(all_bots)} (основной + {len(mirror_bots)} зеркал)")
 
     if WEBHOOK_URL:
         await bot.set_webhook(
@@ -106,7 +111,8 @@ async def on_startup(bot: Bot):
         )
         logging.info(f"✅ Webhook установлен: {WEBHOOK_URL}")
     else:
-        await bot.delete_webhook(drop_pending_updates=False)
+        for target_bot in all_bots:
+            await target_bot.delete_webhook(drop_pending_updates=False)
         logging.info("✅ Режим polling")
 
     logging.info(f"🌍 PORT={PORT}, WEBHOOK_URL={WEBHOOK_URL}")
@@ -142,4 +148,4 @@ if __name__ == "__main__":
         web.run_app(app, host="0.0.0.0", port=PORT)
     else:
         # ===== ЛОКАЛЬНО: polling =====
-        asyncio.run(dp.start_polling(bot))
+        asyncio.run(dp.start_polling(*all_bots))

@@ -1296,15 +1296,17 @@ async def cus_site_toggle(callback: CallbackQuery):
     # Кнопку Mini App у поля ввода тоже нужно обновить.
     try:
         from aiogram.types import MenuButtonDefault, MenuButtonWebApp, WebAppInfo
-        if enabled and settings.miniapp_url:
-            await callback.bot.set_chat_menu_button(
-                menu_button=MenuButtonWebApp(
-                    text="Приложение",
-                    web_app=WebAppInfo(url=settings.miniapp_url),
+        from bot import all_bots
+        for target_bot in all_bots:
+            if enabled and settings.miniapp_url:
+                await target_bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(
+                        text="Приложение",
+                        web_app=WebAppInfo(url=settings.miniapp_url),
+                    )
                 )
-            )
-        else:
-            await callback.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+            else:
+                await target_bot.set_chat_menu_button(menu_button=MenuButtonDefault())
     except Exception:
         pass
 
