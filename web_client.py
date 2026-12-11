@@ -137,7 +137,7 @@ async def outbox_worker():
 async def fetch_web_stats(tg_id: int) -> dict | None:
     """GET /api/referrals/stats — best-effort, None при недоступности."""
     s = await get_settings()
-    if not getattr(s, "site_enabled", True):
+    if getattr(s, "bot_mode", "hybrid") == "autonomous":
         return None
     url = f"{settings.web_api_url}/api/referrals/stats?tgId={tg_id}"
     headers = {"x-bot-secret": settings.telegram_auth_secret}
