@@ -77,9 +77,9 @@ async def on_startup(bot: Bot):
     _spawn(notification_worker(bot))
 
     # Кнопка меню (слева от поля ввода) открывает Telegram Mini App.
+    # Мини-приложение не зависит от видимости веб-сайта.
     s = await get_settings()
-    site_on = bool(getattr(s, "site_enabled", True))
-    if site_on and settings.miniapp_url:
+    if settings.miniapp_url:
         try:
             await bot.set_chat_menu_button(
                 menu_button=MenuButtonWebApp(
@@ -93,7 +93,7 @@ async def on_startup(bot: Bot):
     else:
         try:
             await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
-            logging.info("🌐 Сайт выключен — кнопка Mini App убрана")
+            logging.info("🌐 Мини-приложение не настроено — кнопка убрана")
         except Exception as e:  # noqa: BLE001
             logging.warning(f"Не удалось убрать кнопку Mini App: {e}")
 

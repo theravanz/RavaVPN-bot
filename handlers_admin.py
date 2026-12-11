@@ -384,7 +384,7 @@ async def _render_custom(msg: Message):
         f"💰 Базовые цены:\n{prices_lines}\n"
         f"📱 Устройство: <b>{fmt_money(float(s.device_price_month))}₽/мес</b> · "
         f"<b>{fmt_money(float(s.device_price_day))}₽/день</b>\n"
-        f"🌐 Сайт/мини-апп: <b>{site_line}</b>\n"
+        f"🌐 Сайт: <b>{site_line}</b>\n"
         f"😀 Эмодзи-пак: <b>{emoji_line}</b>\n"
         f"📢 Канал: <b>{s.channel_url or '—'}</b>\n"
         f"👨‍💻 Поддержка: <b>{s.support_url or '—'}</b>\n"
@@ -1264,14 +1264,16 @@ async def cus_site(callback: CallbackQuery):
     await callback.answer()
     s = await get_settings()
     status = "✅ включён" if getattr(s, "site_enabled", True) else "❌ выключен"
+    app_status = "✅ включено" if settings.miniapp_url else "❌ не настроено"
     await _render(
         callback.message,
         (
-            "🌐 <b>Отображение сайта</b>\n\n"
-            f"Сейчас: <b>{status}</b>\n\n"
-            "Если выключить, клиенты не увидят ни одной ссылки и упоминания "
-            "сайта или мини-приложения. Управление останется в боте, а "
-            "недоступные пока разделы честно покажут «в разработке».\n\n"
+            "🌐 <b>Отображение веб-сайта</b>\n\n"
+            f"Веб-сайт: <b>{status}</b>\n"
+            f"Мини-приложение: <b>{app_status}</b>\n\n"
+            "Этот переключатель управляет только веб-сайтом. Если выключить, "
+            "клиенты не увидят ни одной ссылки и упоминания сайта, но "
+            "мини-приложение продолжит работать и останется главным меню бота.\n\n"
             "Уведомления и покупки продолжают работать."
         ),
         site_mode_kb(s),
@@ -1290,13 +1292,13 @@ async def cus_site_toggle(callback: CallbackQuery):
     status = "✅ включён" if enabled else "❌ выключен"
     await _render(
         callback.message,
-        f"🌐 <b>Отображение сайта</b>\n\nСейчас: <b>{status}</b>",
+        f"🌐 <b>Отображение веб-сайта</b>\n\nСейчас: <b>{status}</b>",
         site_mode_kb(s),
     )
-    # Кнопку Mini App у поля ввода тоже нужно обновить.
+    # Кнопку Mini App у поля ввода обновляем независимо от видимости сайта.
     try:
         from aiogram.types import MenuButtonDefault, MenuButtonWebApp, WebAppInfo
-        if enabled and settings.miniapp_url:
+        if settings.miniapp_url:
             await callback.bot.set_chat_menu_button(
                 menu_button=MenuButtonWebApp(
                     text="Приложение",
