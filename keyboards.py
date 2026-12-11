@@ -1,8 +1,8 @@
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.types import WebAppInfo
 
-from config import settings as bot_settings
 from database import Settings
+from notifications import miniapp_url
 
 
 # ========= ЮЗЕРСКОЕ МЕНЮ =========
@@ -12,14 +12,26 @@ MODE_ASSISTANT = "assistant"  # бот — только помощник сай�
 def main_menu_keyboard(s: Settings):
     kb = InlineKeyboardBuilder()
     show_site = bool(getattr(s, "site_enabled", True))
+    app = miniapp_url(s)
 
-    if show_site and bot_settings.miniapp_url:
-        # Первая кнопка — запуск мини-приложения (личный кабинет в Telegram)
-        kb.button(text="🚀 Открыть приложение", web_app=WebAppInfo(url=bot_settings.miniapp_url))
+    if app:
+        # Первая кнопка — запуск мини-приложения (личный кабинет в Telegram).
+        # Работает независимо от того, показываем ли мы веб-сайт.
+        kb.button(text="🚀 Открыть приложение", web_app=WebAppInfo(url=app))
 
-    if show_site and getattr(s, "bot_mode", "hybrid") == MODE_ASSISTANT:
-        # режим «помощник сайту»: вся функциональность — на сайте
-        kb.button(text="🌐 Открыть личный кабинет", url=_site_url(s))
+    if getattr(s, "bot_mode", "hybrid") == MODE_ASSISTANT:
+        if show_site:
+            # режим «помощник сайту»: вся функциональность — на сайте
+            kb.button(text="🌐 Открыть личный кабинет", url=_site_url(s))
+        # Если сайт скрыт, но мини-приложение есть — оставляем только его
+        # и INFO, чтобы бот не показывал «обычное» меню.
+        if show_site or app:
+            kb.button(text="ℹ️ INFO", callback_data="menu:info")
+            kb.adjust(1)
+            return kb.as_markup()
+
+    if not show_site and app:
+        # Сайт скрыт от клиентов → бот работает как оболочка мини-приложения.
         kb.button(text="ℹ️ INFO", callback_data="menu:info")
         kb.adjust(1)
         return kb.as_markup()

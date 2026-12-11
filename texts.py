@@ -8,7 +8,7 @@ def get_brand(target_bot, s) -> tuple[str, str]:
     if target_bot is None:
         return default_name, default_user
     try:
-        from bot import bot as main_bot, BOT_META
+        from config import BOT_META
         name, uname = BOT_META.get(target_bot.id, ("", ""))
         return name or default_name, uname or default_user
     except Exception:

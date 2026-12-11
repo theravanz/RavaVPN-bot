@@ -59,23 +59,30 @@ def _back_to_menu_kb():
 
 
 async def _assistant_guard(callback: CallbackQuery) -> bool:
-    """В режиме «помощник сайту» эти разделы доступны только на сайте."""
+    """В режиме «помощник» эти разделы доступны только в основном интерфейсе."""
     s = await get_settings()
-    if not site_visible(s):
-        return False
     if getattr(s, "bot_mode", "hybrid") != "assistant":
         return False
+    show_site = site_visible(s)
+    app = miniapp_url(s)
+    if not show_site and not app:
+        return False
     kb = InlineKeyboardBuilder()
-    from keyboards import _site_url
-    kb.button(text="🌐 Открыть на сайте", url=_site_url(s))
-    kb.adjust(1)
-    await callback.message.answer(
-        text=(
+    if show_site:
+        from keyboards import _site_url
+        kb.button(text="🌐 Открыть на сайте", url=_site_url(s))
+        hint = (
             "🌐 Бот сейчас работает <b>как помощник сайта</b>: здесь только вход по коду.\n"
             "Этот раздел доступен в личном кабинете на сайте 👇"
-        ),
-        reply_markup=kb.as_markup(),
-    )
+        )
+    else:
+        kb.button(text="🚀 Открыть приложение", web_app=WebAppInfo(url=app))
+        hint = (
+            "🚀 Этот раздел доступен в <b>мини-приложении</b>.\n"
+            "Откройте его кнопкой ниже 👇"
+        )
+    kb.adjust(1)
+    await callback.message.answer(text=hint, reply_markup=kb.as_markup())
     return True
 
 
@@ -107,14 +114,14 @@ async def send_main_menu(message: Message):
         try:
             await message.answer_photo(
                 photo=s.main_menu_photo_id,
-                caption=get_main_menu_text(s, getattr(locals().get("message"), "bot", None) or getattr(locals().get("callback"), "bot", None)),
+                caption=get_main_menu_text(s, message.bot),
                 reply_markup=kb,
             )
             return
         except Exception:
             pass
 
-    await message.answer(text=get_main_menu_text(s, getattr(locals().get("message"), "bot", None) or getattr(locals().get("callback"), "bot", None)), reply_markup=kb)
+    await message.answer(text=get_main_menu_text(s, message.bot), reply_markup=kb)
 
 
 @router.message(CommandStart())
@@ -165,9 +172,10 @@ async def handle_referral_start(message: Message, ref_code: str):
             "/api/referrals/event",
             {"tgId": str(tg_id), "tgUsername": username, "refCode": ref_code},
         )
+        s = await get_settings()
         await message.answer(
             f"🎉 Вас пригласил <b>{('@' + inviter.username) if inviter.username else 'друг'}</b>! "
-            f"Приятного пользования {get_brand(callback.bot, await get_settings())[0]}."
+            f"Приятного пользования {get_brand(message.bot, s)[0]}."
         )
     # повторный переход по чужой ссылке — просто игнорируем (уже приглашён)
 
@@ -182,7 +190,7 @@ async def referral_menu(callback: CallbackQuery):
     s = await get_settings()
 
     # Единый источник истины — сайт: берём его код, локальный только как запасной
-    stats = await fetch_web_stats(tg_id) if site_visible(s) else None
+    stats = await fetch_web_stats(tg_id)
     if stats:
         code = stats["refCode"]
         # сохраняем сайт-код в локальное зеркало, чтобы он же ушёл в пригласительные события
@@ -786,11 +794,12 @@ async def info_menu(callback: CallbackQuery):
     await callback.answer()
     s = await get_settings()
     kb = InlineKeyboardBuilder()
+    show_site = site_visible(s)
     app = miniapp_url(s)
-    web = settings.web_api_url if settings.web_api_url.startswith("http") else None
+    web = settings.web_api_url if show_site and settings.web_api_url.startswith("http") else None
     if app:
         kb.button(text="🚀 Открыть приложение", web_app=WebAppInfo(url=app))
-    elif web and "localhost" not in web and site_visible(s):
+    elif web and "localhost" not in web:
         kb.button(text="🌐 Личный кабинет на сайте", url=web)
     kb.button(text=f"💬 {TG_SUPPORT_LABEL}", url=s.support_url or TG_SUPPORT_URL)
     kb.adjust(1)
@@ -799,15 +808,21 @@ async def info_menu(callback: CallbackQuery):
         if s.trial_enabled
         else ""
     )
-    site_block = (
-        "🔐 <b>Кабинет на сайте</b> — управление устройствами, рефералы, история и подарки. "
-        "Войти можно через этого бота в один клик.\n\n"
-        if site_visible(s) and (app or web)
-        else (
+    if app:
+        site_block = (
+            "🔐 <b>Кабинет в приложении</b> — управление устройствами, рефералы, "
+            "история и подарки. Открывается из бота в один клик.\n\n"
+        )
+    elif show_site and web:
+        site_block = (
+            "🔐 <b>Кабинет на сайте</b> — управление устройствами, рефералы, история и подарки. "
+            "Войти можно через этого бота в один клик.\n\n"
+        )
+    else:
+        site_block = (
             "🛠 <b>Управление</b> — через меню бота. Часть разделов "
             "(например, устройства) пока в разработке.\n\n"
         )
-    )
     await callback.message.answer(
         text=(
             "ℹ️ <b>INFO</b>\n\n"
