@@ -57,8 +57,9 @@ class Settings(Base):
     # режим работы: autonomous | online | hybrid
     bot_mode: Mapped[str] = mapped_column(String(16), default="hybrid")
 
-    # Отображение сайта/мини-приложения клиентам. Если выключено — бот
-    # нигде не показывает ссылки и упоминания сайта.
+    # Отображение веб-сайта клиентам. Если выключено — бот нигде не
+    # показывает ссылки и упоминания сайта. Мини-приложение при этом
+    # продолжает работать и остаётся основным интерфейсом бота.
     site_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     site_url: Mapped[str] = mapped_column(String(256), default="")
 

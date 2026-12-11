@@ -16,7 +16,7 @@ from database import init_db, get_settings
 from web_client import outbox_worker
 from handlers_admin import router as admin_router
 from handlers_user import router as user_router
-from config import settings, get_mirror_tokens
+from config import settings, get_mirror_tokens, BOT_META
 from emoji import EmojiMiddleware, load_from_db as load_emoji
 from workers import notification_worker
 
@@ -50,7 +50,6 @@ def _make_bot(token: str) -> Bot:
 bot = _make_bot(BOT_TOKEN)
 mirror_bots = [_make_bot(t) for t in get_mirror_tokens() if t != BOT_TOKEN]
 all_bots = [bot, *mirror_bots]
-BOT_META: dict[int, tuple[str, str]] = {}
 
 dp = Dispatcher()
 
@@ -83,15 +82,15 @@ async def on_startup(bot: Bot):
     _spawn(notification_worker(bot))
 
     # Кнопка меню (слева от поля ввода) открывает Telegram Mini App на всех ботах.
+    # Мини-приложение не зависит от видимости веб-сайта.
     s = await get_settings()
-    site_on = bool(getattr(s, "site_enabled", True))
     for target_bot in all_bots:
         try:
             me = await target_bot.get_me()
             BOT_META[target_bot.id] = (me.first_name or "", me.username or "")
         except Exception as e:  # noqa: BLE001
             logging.warning(f"Не удалось получить get_me для бота {target_bot.id}: {e}")
-        if site_on and settings.miniapp_url:
+        if settings.miniapp_url:
             try:
                 await target_bot.set_chat_menu_button(
                     menu_button=MenuButtonWebApp(

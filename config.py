@@ -42,3 +42,6 @@ def get_mirror_tokens() -> list[str]:
     if not settings.mirror_bot_tokens:
         return []
     return [x.strip() for x in settings.mirror_bot_tokens.split(",") if x.strip()]
+
+# Кэш публичных данных ботов (имя, username) для динамического бренда.
+BOT_META: dict[int, tuple[str, str]] = {}

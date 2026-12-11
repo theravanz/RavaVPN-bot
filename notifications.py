@@ -2,10 +2,10 @@
 Уведомления клиентам и владельцу бота.
 
 Правило отображения сайта:
-- settings.site_enabled = True  → можно показывать ссылки на сайт/мини-апп;
-- settings.site_enabled = False → ни одного упоминания сайта у клиента,
-  управление только через бота (и честная пометка «в разработке» там,
-  где возможностей бота пока нет).
+- settings.site_enabled = True  → можно показывать ссылки на веб-сайт;
+- settings.site_enabled = False → ни одного упоминания сайта у клиента.
+  Мини-приложение при этом продолжает работать: это отдельный интерфейс,
+  который ходит в тот же web API, но не требует ссылок на сайт.
 """
 
 from __future__ import annotations
@@ -59,8 +59,13 @@ def site_url(s: Settings | None) -> str | None:
     return url.rstrip("/")
 
 
+def miniapp_visible(s: Settings | None) -> bool:
+    """Мини-приложение не зависит от видимости веб-сайта."""
+    return bool((settings.miniapp_url or "").strip())
+
+
 def miniapp_url(s: Settings | None) -> str | None:
-    if not site_visible(s):
+    if not miniapp_visible(s):
         return None
     url = (settings.miniapp_url or "").strip()
     if not url:
@@ -381,7 +386,7 @@ async def build_expiring_text(tg_id: int, sub: Subscription, stage: str) -> str:
     if miniapp_url(s):
         tail = (
             "Чтобы продолжить, пополните баланс и выберите тариф в приложении.\n"
-            "VPN оставили только для оплаты: включите его и откройте сайт или мини-приложение"
+            "VPN оставили только для оплаты: включите его и откройте мини-приложение"
         )
     else:
         tail = (
