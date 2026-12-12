@@ -14,6 +14,7 @@ from database import (
     MIN_PRICES, Payment, Plan, SessionMaker, Settings, Subscription, User,
     _utcnow, delete_promo, fmt_money, get_admin_summary, get_miniapp_tariff,
     get_miniapp_tariffs, get_plan, get_plans, get_promo, get_settings, get_stats,
+    is_autonomous,
     list_promos, normalize_promo, promo_plan_label, save_promo,
     set_promo_plan_filter, toggle_promo, update_miniapp_tariff,
 )
@@ -147,8 +148,8 @@ async def admin_mode_menu(callback: CallbackQuery):
             "🧭 <b>Режим работы бота</b>\n\n"
             "• <b>Гибрид</b> — бот и сайт работают вместе.\n"
             "• <b>Помощник сайту</b> — в боте только вход по коду.\n"
-            "• <b>Автономный</b> — только бот, сайт не используется. "
-            "Мини-приложение продолжает работать.\n\n"
+            "• <b>Автономный</b> — только бот: сайт и мини-приложение "
+            "не используются, все покупки и управление — в самом боте.\n\n"
             "Выберите режим:"
         ),
         kb.as_markup(),
@@ -169,6 +170,9 @@ async def admin_mode_set(callback: CallbackQuery):
         if st:
             st.bot_mode = key
             await session.commit()
+
+    # В автономном режиме убираем Mini App из меню бота, в гибриде возвращаем.
+    await _sync_mini_app_button(await get_settings())
 
     await callback.answer(f"Режим: {labels[key]}", show_alert=True)
     await _render(callback.message, await _panel_text(), admin_main_kb())
@@ -400,8 +404,11 @@ async def ban_toggle(callback: CallbackQuery):
 # ========= КАСТОМИЗАЦИЯ =========
 async def _render_custom(msg: Message):
     s = await get_settings()
-    plans = await get_plans()
-    prices_lines = "\n".join(f"• {p.name} — {fmt_money(float(p.price))}₽" for p in plans)
+    tariffs = await get_miniapp_tariffs()
+    prices_lines = "\n".join(
+        f"• {t.name} — {fmt_money(float(t.monthly_price))}₽/мес · {t.devices} устр."
+        for t in tariffs
+    ) or "• —"
     trial = f"включена, {s.trial_days} дн. · бесплатно" if s.trial_enabled else "выключена"
     site_line = "✅ показывается клиентам" if getattr(s, "site_enabled", True) else "❌ скрыт от клиентов"
     if getattr(s, "emoji_enabled", False):
@@ -412,7 +419,7 @@ async def _render_custom(msg: Message):
         msg,
         f"⚙️ <b>Кастомизация (конфиг)</b>\n\n"
         f"✏️ Название: <b>{s.bot_name}</b>\n"
-        f"💰 Базовые цены:\n{prices_lines}\n"
+        f"🛒 Тарифы (бот и мини-апп):\n{prices_lines}\n"
         f"📱 Устройство: <b>{fmt_money(float(s.device_price_month))}₽/мес</b> · "
         f"<b>{fmt_money(float(s.device_price_day))}₽/день</b>\n"
         f"🌐 Сайт: <b>{site_line}</b>\n"
@@ -1290,24 +1297,59 @@ async def save_logs(message: Message, state: FSMContext):
 
 
 # ---- САЙТ / ЭМОДЗИ ----
+async def _sync_mini_app_button(s) -> None:
+    """Кнопка Mini App у поля ввода: есть в гибриде, нет в автономном режиме."""
+    try:
+        from aiogram.types import MenuButtonDefault, MenuButtonWebApp, WebAppInfo
+        from bot import all_bots
+        show_mini_app = bool(settings.miniapp_url) and not is_autonomous(s)
+        for target_bot in all_bots:
+            if show_mini_app:
+                await target_bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(
+                        text="Приложение",
+                        web_app=WebAppInfo(url=settings.miniapp_url),
+                    )
+                )
+            else:
+                await target_bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+    except Exception:
+        pass
+
+
 @router.callback_query(F.data == "cus:site")
 async def cus_site(callback: CallbackQuery):
     await callback.answer()
     s = await get_settings()
+    autonomous = is_autonomous(s)
     status = "✅ включён" if getattr(s, "site_enabled", True) else "❌ выключен"
-    app_status = "✅ включено" if settings.miniapp_url else "❌ не настроено"
+    if autonomous:
+        app_status = "❌ отключено (автономный режим)"
+    else:
+        app_status = "✅ включено" if settings.miniapp_url else "❌ не настроено"
+    if autonomous:
+        explanation = (
+            "Сейчас включён <b>автономный режим</b>: ни сайта, ни мини-приложения "
+            "нет — всё управление и покупки идут через бота.\n"
+            "Чтобы вернуть сайт и приложение, выберите «Гибрид» в "
+            "🧭 Режиме работы бота."
+        )
+    else:
+        explanation = (
+            "Этот переключатель управляет только веб-сайтом. Если выключить, "
+            "клиенты не увидят ни одной ссылки и упоминания сайта, но "
+            "мини-приложение продолжит работать и останется главным меню бота.\n"
+            "Меню и покупки в боте при этом не пропадают.\n\n"
+            "Полностью отключить сайт вместе с мини-приложением можно отдельно: "
+            "🧭 Режим работы бота → Автономный."
+        )
     await _render(
         callback.message,
         (
             "🌐 <b>Отображение веб-сайта</b>\n\n"
             f"Веб-сайт: <b>{status}</b>\n"
             f"Мини-приложение: <b>{app_status}</b>\n\n"
-            "Этот переключатель управляет только веб-сайтом. Если выключить, "
-            "клиенты не увидят ни одной ссылки и упоминания сайта, но "
-            "мини-приложение продолжит работать и останется главным меню бота.\n"
-            "Меню и покупки в боте при этом не пропадают.\n\n"
-            "Полностью отключить сайт (автономный режим) можно отдельно: "
-            "🧭 Режим работы бота.\n\n"
+            f"{explanation}\n\n"
             "Уведомления и покупки продолжают работать."
         ),
         site_mode_kb(s),
@@ -1329,22 +1371,9 @@ async def cus_site_toggle(callback: CallbackQuery):
         f"🌐 <b>Отображение веб-сайта</b>\n\nСейчас: <b>{status}</b>",
         site_mode_kb(s),
     )
-    # Кнопку Mini App у поля ввода обновляем независимо от видимости сайта.
-    try:
-        from aiogram.types import MenuButtonDefault, MenuButtonWebApp, WebAppInfo
-        from bot import all_bots
-        for target_bot in all_bots:
-            if settings.miniapp_url:
-                await target_bot.set_chat_menu_button(
-                    menu_button=MenuButtonWebApp(
-                        text="Приложение",
-                        web_app=WebAppInfo(url=settings.miniapp_url),
-                    )
-                )
-            else:
-                await target_bot.set_chat_menu_button(menu_button=MenuButtonDefault())
-    except Exception:
-        pass
+    # Кнопку Mini App у поля ввода обновляем независимо от видимости сайта,
+    # но в автономном режиме мини-приложения нет.
+    await _sync_mini_app_button(s)
 
 
 @router.callback_query(F.data == "cus:emoji")

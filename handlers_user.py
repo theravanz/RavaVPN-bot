@@ -12,15 +12,29 @@ from config import settings
 from database import (
     SessionMaker, User,
     attach_referral, ensure_referral_code, find_user_by_ref_code,
-    get_plan, get_plans, get_settings, get_user, reserve_promo,
+    get_miniapp_tariff, get_miniapp_tariffs,
+    get_plan, get_settings, get_user, reserve_promo,
     set_promo_redemption, upsert_user, validate_promo,
 )
 from keyboards import main_menu_keyboard
+from pricing import (
+    MONTHS,
+    custom_monthly,
+    custom_range,
+    lte_label,
+    lte_steps,
+    months_key,
+    months_label,
+    price_breakdown,
+    traffic_label,
+    traffic_steps,
+)
 from texts import get_brand, get_main_menu_text, get_stub_text
 from web_client import fetch_web_stats, web_post
 from notifications import (
     build_purchase_text,
     miniapp_url,
+    plan_context,
     send_admin,
     site_visible,
     subscription_kb,
@@ -229,27 +243,149 @@ async def referral_menu(callback: CallbackQuery):
     )
 
 
-# ========= ПОКУПКА ПОДПИСКИ: визард как на сайте (тариф → устройства → промокод → оплата) =========
+# ========= ПОКУПКА ПОДПИСКИ: тарифы как в мини-приложении =========
 
 class BuyFSM(StatesGroup):
     promo = State()          # ждём текст промокода
     payment = State()        # выбранный способ оплаты запоминаем в data
 
 
-def _kb_back_to_plans():
+def _rub(value) -> str:
+    return f"{float(value):,.0f}".replace(",", " ")
+
+
+def _step_label(step: dict) -> str:
+    gb = step.get("gb")
+    if gb is None:
+        return "∞"
+    if int(gb) >= 1024:
+        return "1 ТБ"
+    return f"{int(gb)} ГБ"
+
+
+def _tariff_button(t) -> str:
+    if t.key == "CUSTOM":
+        low, high = custom_range(t)
+        return f"CUSTOM — {_rub(low)}–{_rub(high)} ₽/мес"
+    return f"{t.name} — {_rub(t.monthly_price)} ₽/мес · {t.devices} устр."
+
+
+async def _kb_tariffs():
+    """Тарифы те же, что в мини-приложении (таблица miniapp_tariffs)."""
     kb = InlineKeyboardBuilder()
-    kb.button(text="← К тарифам", callback_data="menu:subscribe")
+    for t in await get_miniapp_tariffs(only_active=True):
+        kb.button(text=_tariff_button(t), callback_data=f"buy:tier:{t.key}")
+    kb.button(text="⬅️ Назад", callback_data="menu:main")
     kb.adjust(1)
     return kb.as_markup()
 
 
-async def _kb_plans():
+def _kb_back_to_tariffs():
     kb = InlineKeyboardBuilder()
-    plans = await get_plans()
-    for p in plans:
-        kb.button(text=f"{p.name} — {p.price:,.0f} ₽", callback_data=f"buy:plan:{p.key}")
+    kb.button(text="⬅️ К тарифам", callback_data="menu:subscribe")
     kb.adjust(1)
     return kb.as_markup()
+
+
+def _price_range(t) -> tuple[float, float]:
+    if t.key == "CUSTOM":
+        return custom_range(t)
+    monthly = float(t.monthly_price or 0)
+    return monthly, monthly
+
+
+def _duration_kb(t, monthly: float):
+    kb = InlineKeyboardBuilder()
+    price_range = _price_range(t)
+    for months in MONTHS:
+        p = price_breakdown(monthly, t.key, months, price_range)
+        label = f"{months_label(months)} — {_rub(p['total'])} ₽"
+        if p["benefit"]:
+            label += f" · выгода {_rub(p['benefit'])} ₽"
+        callback = (
+            f"buy:cust:go:{months}"
+            if t.key == "CUSTOM"
+            else f"buy:dur:{t.key}:{months}"
+        )
+        kb.button(text=label, callback_data=callback)
+    kb.button(text="↩️ Другой тариф", callback_data="menu:subscribe")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def _custom_values(data: dict, t) -> tuple[int, int, int]:
+    traffic = traffic_steps(t)
+    lte = lte_steps(t)
+    traffic_idx = min(max(0, int(data.get("traffic_idx", 0))), len(traffic) - 1)
+    lte_idx = min(max(0, int(data.get("lte_idx", 0))), len(lte) - 1)
+    devices = min(max(1, int(data.get("devices", 1))), max(1, int(t.devices or 1)))
+    return traffic_idx, lte_idx, devices
+
+
+def _custom_text(t, traffic_idx: int, lte_idx: int, devices: int) -> str:
+    traffic = traffic_steps(t)[traffic_idx]
+    lte = lte_steps(t)[lte_idx]
+    monthly = custom_monthly(t, traffic_idx, lte_idx, devices)
+    return (
+        "💎 <b>Сборка CUSTOM</b>\n\n"
+        f"📶 Трафик: <b>{_step_label(traffic)}</b>\n"
+        f"📡 LTE: <b>{_step_label(lte)}</b>\n"
+        f"💻 Устройств: <b>{devices}</b>\n\n"
+        f"Итого: <b>{_rub(monthly)} ₽/мес</b>\n\n"
+        "<i>Настройте параметры и выберите срок.</i>"
+    )
+
+
+def _custom_kb(t, traffic_idx: int, lte_idx: int, devices: int):
+    traffic = traffic_steps(t)
+    lte = lte_steps(t)
+    next_traffic = (traffic_idx + 1) % len(traffic)
+    next_lte = (lte_idx + 1) % len(lte)
+    kb = InlineKeyboardBuilder()
+    kb.button(
+        text=f"📶 Трафик: {_step_label(traffic[traffic_idx])} ▸",
+        callback_data=f"buy:cust:traffic:{next_traffic}",
+    )
+    kb.button(
+        text=f"📡 LTE: {_step_label(lte[lte_idx])} ▸",
+        callback_data=f"buy:cust:lte:{next_lte}",
+    )
+    kb.button(text="➖", callback_data=f"buy:cust:dev:{max(1, devices - 1)}")
+    kb.button(text=f"💻 {devices} устр.", callback_data="noop")
+    kb.button(
+        text="➕",
+        callback_data=f"buy:cust:dev:{min(max(1, int(t.devices or 1)), devices + 1)}",
+    )
+    kb.button(text="Дальше: срок →", callback_data="buy:cust:next")
+    kb.button(text="↩️ Другой тариф", callback_data="menu:subscribe")
+    kb.adjust(1, 1, 3, 1, 1)
+    return kb.as_markup()
+
+
+async def _edit_or_send(callback: CallbackQuery, text: str, kb=None):
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+
+
+def _order_amount(data: dict, t, promo_obj=None) -> tuple[float, dict]:
+    months = int(data.get("months", 1))
+    monthly = float(data.get("monthly") or (t.monthly_price if t else 0))
+    price_range = _price_range(t) if t is not None else None
+    pricing = price_breakdown(monthly, t.key if t else "1m", months, price_range)
+    amount = float(pricing["total"])
+    if promo_obj is not None:
+        if promo_obj.kind == "percent":
+            amount = round(amount * (1 - min(100.0, float(promo_obj.value)) / 100), 2)
+        elif promo_obj.kind == "fixed":
+            amount = max(0.0, round(amount - float(promo_obj.value), 2))
+    return amount, pricing
+
+
+@router.callback_query(F.data == "noop")
+async def noop_cb(callback: CallbackQuery):
+    await callback.answer()
 
 
 @router.callback_query(F.data == "menu:subscribe")
@@ -260,15 +396,16 @@ async def subscribe_menu(callback: CallbackQuery, state: FSMContext):
     await state.clear()
 
     # Проверяем активную подписку
-    from database import get_active_subscription, get_plan
+    from database import get_active_subscription
     from datetime import datetime
 
     sub = await get_active_subscription(callback.from_user.id)
 
     if sub:
         # Показываем управление существующей подпиской
-        plan_obj = await get_plan(sub.plan)
-        plan_name = plan_obj.name if plan_obj else sub.plan
+        plan_name, monthly_price, _plan_id = await plan_context(
+            callback.from_user.id, sub.plan
+        )
         delta = sub.expires_at - datetime.utcnow()
         days_left = max(delta.days, 0)
         hours_left = delta.seconds // 3600 if delta.total_seconds() > 0 else 0
@@ -282,15 +419,16 @@ async def subscribe_menu(callback: CallbackQuery, state: FSMContext):
             f"{site.rstrip('/')}/connect?user={callback.from_user.id}"
             if site else None
         )
-        price = plan_obj.price if plan_obj else 250
+        price = monthly_price or 250
 
         text = (
             f"💳 <b>Подписка {project_name}</b>\n\n"
             f"ℹ️ Статус: 🟢 <b>Активна</b>\n"
+            f"💎 Тариф: <b>{plan_name}</b>\n"
             f"🕓 Осталось: <b>{days_left} дн. {hours_left} ч.</b>\n"
             f"💻 Лимит устройств: <b>{sub.devices}</b>\n"
             f"📅 Действует до: <b>{sub.expires_at:%d.%m.%Y}</b>\n\n"
-            f"⚠️ Продление — <b>{price:,.0f} ₽</b> за период. "
+            f"⚠️ Продление — <b>{price:,.0f} ₽</b> в месяц. "
             "Если не продлить, подписка будет приостановлена."
         )
         if not app and not site:
@@ -323,81 +461,171 @@ async def subscribe_menu(callback: CallbackQuery, state: FSMContext):
         callback,
         text=(
             "💎 <b>Оформление подписки</b>\n\n"
-            "Покупка доступна от одного месяца. Трафик — <b>безлимитный</b>.\n\n"
+            "Тарифы и цены — как в приложении. Подписка — от одного месяца, "
+            "чем дольше срок, тем выгоднее.\n\n"
             "<b>Шаг 1 из 3</b> — выберите тариф:"
         ),
-        kb=await _kb_plans(),
+        kb=await _kb_tariffs(),
     )
 
 
-@router.callback_query(F.data.startswith("buy:plan:"))
-async def buy_choose_devices(callback: CallbackQuery, state: FSMContext):
+@router.callback_query(F.data == "menu:renew")
+async def renew_menu(callback: CallbackQuery, state: FSMContext):
+    """Продление: показываем те же тарифы, что и в мини-приложении."""
     await callback.answer()
-    key = callback.data.split(":")[2]
-    plan = await get_plan(key)
-    if not plan:
-        await callback.answer("Тариф не найден", show_alert=True)
+    if await _assistant_guard(callback):
+        return
+    await state.clear()
+    await _swap(
+        callback,
+        text=(
+            "🔁 <b>Продление подписки</b>\n\n"
+            "Выберите тариф — новый срок прибавится к текущей подписке.\n\n"
+            "<b>Шаг 1 из 3</b> — выберите тариф:"
+        ),
+        kb=await _kb_tariffs(),
+    )
+
+
+@router.callback_query(F.data.startswith("buy:tier:"))
+async def buy_tier(callback: CallbackQuery, state: FSMContext):
+    key = callback.data.split(":", 2)[2]
+    t = await get_miniapp_tariff(key)
+    if not t or not t.is_active:
+        await callback.answer("Тариф недоступен", show_alert=True)
+        return
+    await callback.answer()
+
+    await state.update_data(tier=key)
+    if key == "CUSTOM":
+        await state.update_data(traffic_idx=0, lte_idx=0, devices=1)
+        traffic_idx, lte_idx, devices = _custom_values(await state.get_data(), t)
+        await _edit_or_send(
+            callback,
+            _custom_text(t, traffic_idx, lte_idx, devices),
+            _custom_kb(t, traffic_idx, lte_idx, devices),
+        )
         return
 
-    await state.update_data(plan_key=key)
-    s = await get_settings()
-    kb = InlineKeyboardBuilder()
-    n = 3
-    kb.button(text="➖", callback_data=f"buy:dev:{key}:{n - 1}")
-    kb.button(text=f"{n} устройства", callback_data="noop")
-    kb.button(text="➕", callback_data=f"buy:dev:{key}:{n + 1}")
-    kb.button(text="Дальше: промокод →", callback_data=f"buy:promo:{key}:{n}")
-    kb.button(text="↩️ Другой тариф", callback_data="menu:subscribe")
-    kb.adjust(3, 1, 1)
+    monthly = float(t.monthly_price or 0)
+    traffic = traffic_label(t.base_gb)
+    lte = f" · LTE {t.lte_gb} ГБ" if t.lte_gb else ""
+    text = (
+        f"💎 <b>{t.name}</b> — {_rub(monthly)} ₽/мес\n\n"
+        f"📶 Трафик: {traffic}{lte}\n"
+        f"💻 Устройств: {t.devices}\n"
+        f"🌍 Серверов: {t.servers}\n\n"
+        "<b>Шаг 2 из 3</b> — выберите срок:"
+    )
+    await _edit_or_send(callback, text, _duration_kb(t, monthly))
 
-    extra = s.device_price_month
-    await callback.message.edit_text(
-        text=(
-            f"💎 Тариф <b>{plan.name}</b> — {plan.price:,.0f} ₽\n\n"
-            f"<b>Шаг 2 из 3</b> — количество устройств.\n"
-            f"В базе — 3 устройства, каждое дополнительное +{extra:,.0f} ₽/мес."
-        ),
-        reply_markup=kb.as_markup(),
+
+@router.callback_query(F.data.startswith("buy:cust:"))
+async def buy_custom(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    parts = callback.data.split(":")
+    action = parts[2]
+    data = await state.get_data()
+    t = await get_miniapp_tariff(data.get("tier", ""))
+    if not t:
+        await _edit_or_send(
+            callback,
+            "⚠️ Тариф не найден. Начните заново.",
+            _kb_back_to_tariffs(),
+        )
+        return
+
+    traffic_idx, lte_idx, devices = _custom_values(data, t)
+
+    if action == "traffic":
+        traffic_idx = int(parts[3])
+    elif action == "lte":
+        lte_idx = int(parts[3])
+    elif action == "dev":
+        devices = int(parts[3])
+    elif action == "next":
+        traffic = traffic_steps(t)[traffic_idx]
+        lte = lte_steps(t)[lte_idx]
+        monthly = custom_monthly(t, traffic_idx, lte_idx, devices)
+        await state.update_data(
+            traffic_idx=traffic_idx,
+            lte_idx=lte_idx,
+            devices=devices,
+            monthly=monthly,
+            traffic_gb=traffic["gb"],
+            lte_gb=lte["gb"],
+        )
+        text = (
+            f"💎 <b>CUSTOM</b> — {_rub(monthly)} ₽/мес\n\n"
+            f"📶 {_step_label(traffic)} · 📡 LTE {_step_label(lte)} · 💻 {devices} устр.\n\n"
+            "<b>Шаг 2 из 3</b> — выберите срок:"
+        )
+        await _edit_or_send(callback, text, _duration_kb(t, monthly))
+        return
+    elif action == "go":
+        months = int(parts[3])
+        await state.update_data(months=months)
+        await _start_promo_step(callback, state)
+        return
+
+    traffic_idx, lte_idx, devices = _custom_values(
+        {"traffic_idx": traffic_idx, "lte_idx": lte_idx, "devices": devices}, t
+    )
+    await state.update_data(
+        traffic_idx=traffic_idx, lte_idx=lte_idx, devices=devices
+    )
+    await _edit_or_send(
+        callback,
+        _custom_text(t, traffic_idx, lte_idx, devices),
+        _custom_kb(t, traffic_idx, lte_idx, devices),
     )
 
 
-@router.callback_query(F.data.startswith("buy:dev:"))
-async def buy_devices_step(callback: CallbackQuery, state: FSMContext):
+@router.callback_query(F.data.startswith("buy:dur:"))
+async def buy_duration(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
-    _, _, key, n = callback.data.split(":")
-    n = max(3, min(10, int(n)))
-    kb = InlineKeyboardBuilder()
-    kb.button(text="➖", callback_data=f"buy:dev:{key}:{n - 1}")
-    kb.button(text=f"{n} {'устройство' if n == 3 else 'устройства' if n <= 4 else 'устройств'}", callback_data="noop")
-    kb.button(text="➕", callback_data=f"buy:dev:{key}:{n + 1}")
-    kb.button(text="Дальше: промокод →", callback_data=f"buy:promo:{key}:{n}")
-    kb.button(text="↩️ Другой тариф", callback_data="menu:subscribe")
-    kb.adjust(3, 1, 1)
-    try:
-        await callback.message.edit_reply_markup(reply_markup=kb.as_markup())
-    except Exception:
-        pass  # нажали слишком быстро, разметка уже такая
+    _, _, key, months = callback.data.split(":")
+    t = await get_miniapp_tariff(key)
+    if not t:
+        await _edit_or_send(
+            callback,
+            "⚠️ Тариф не найден. Начните заново.",
+            _kb_back_to_tariffs(),
+        )
+        return
+
+    months = int(months)
+    await state.update_data(
+        tier=key,
+        months=months,
+        devices=int(t.devices or 1),
+        monthly=float(t.monthly_price or 0),
+        traffic_gb=t.base_gb,
+        lte_gb=t.lte_gb,
+    )
+    await _start_promo_step(callback, state)
 
 
-@router.callback_query(F.data.startswith("buy:promo:"))
-async def buy_promo_step(callback: CallbackQuery, state: FSMContext):
-    await callback.answer()
-    _, _, key, n = callback.data.split(":")
-    plan = await get_plan(key)
+async def _start_promo_step(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    t = await get_miniapp_tariff(data.get("tier", ""))
+    months = int(data.get("months", 1))
+    devices = int(data.get("devices", (t.devices if t else 1) or 1))
     await state.set_state(BuyFSM.promo)
-    await state.update_data(plan_key=key, devices=int(n))
+    await state.update_data(promo=None)
     kb = InlineKeyboardBuilder()
-    kb.button(text="Пропустить →", callback_data=f"buy:method:{key}:{n}")
-    kb.button(text="↩️ К устройствам", callback_data=f"buy:plan:{key}")
+    kb.button(text="Пропустить →", callback_data="buy:skip")
+    kb.button(text="↩️ К тарифам", callback_data="menu:subscribe")
     kb.adjust(1)
-    await callback.message.edit_text(
-        text=(
-            f"🎁 <b>Шаг 3 из 3</b> — промокод.\n\n"
-            f"Тариф «{plan.name}» на {n} устройств выбран. "
-            f"Если у вас есть промокод — отправьте его следующим сообщением. "
-            f"Нет — нажмите «Пропустить»."
+    await _edit_or_send(
+        callback,
+        (
+            "🎁 <b>Шаг 3 из 3</b> — промокод.\n\n"
+            f"Тариф «{t.name if t else '—'}» · {months_label(months)} · {devices} устр.\n\n"
+            "Если у вас есть промокод — отправьте его следующим сообщением. "
+            "Нет — нажмите «Пропустить»."
         ),
-        reply_markup=kb.as_markup(),
+        kb.as_markup(),
     )
     await state.update_data(step_msg=callback.message.message_id)
 
@@ -406,10 +634,9 @@ async def buy_promo_step(callback: CallbackQuery, state: FSMContext):
 async def buy_promo_input(message: Message, state: FSMContext):
     promo = message.text.strip()
     data = await state.get_data()
-    key, n = data["plan_key"], data["devices"]
-    plan = await get_plan(key)
+    plan_key = months_key(data.get("months", 1))
 
-    promo_obj, err = await validate_promo(promo, message.from_user.id, key)
+    promo_obj, err = await validate_promo(promo, message.from_user.id, plan_key)
     if err:
         await message.answer(
             f"⚠️ {err}.\n\nОтправь другой промокод или нажми «Пропустить»."
@@ -423,31 +650,50 @@ async def buy_promo_input(message: Message, state: FSMContext):
         pass
 
     await state.update_data(promo=promo_obj.code)
-    await _show_payment_step(message, state, plan, n, promo_obj.code)
+    await _show_payment_step(message, state)
 
 
-@router.callback_query(F.data.startswith("buy:method:"))
+@router.callback_query(F.data == "buy:skip")
 async def buy_promo_skipped(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
-    _, _, key, n = callback.data.split(":")
-    plan = await get_plan(key)
-    await _show_payment_step(callback.message, state, plan, int(n), None)
+    await state.update_data(promo=None)
+    await _show_payment_step(callback.message, state)
 
 
-async def _show_payment_step(msg_for: Message, state: FSMContext, plan, n: int, promo: str | None):
+async def _show_payment_step(msg_for: Message, state: FSMContext):
+    data = await state.get_data()
+    t = await get_miniapp_tariff(data.get("tier", ""))
+    months = int(data.get("months", 1))
+    devices = int(data.get("devices", (t.devices if t else 1) or 1))
+    promo = data.get("promo")
+
+    promo_obj = None
+    if promo:
+        promo_obj, _ = await validate_promo(
+            promo, msg_for.from_user.id, months_key(months)
+        )
+    amount, pricing = _order_amount(data, t, promo_obj)
+
     await state.set_state(BuyFSM.payment)
-    await state.update_data(payment=None, promo=promo)
+    await state.update_data(payment=None)
     kb = InlineKeyboardBuilder()
     for pid, label in PAYMENT_METHODS:
         kb.button(text=label, callback_data=f"buy:pay:{pid}")
     kb.button(text="✅ К оплате", callback_data="buy:checkout")
     kb.adjust(1)
+
     promo_line = f"\n🎟 Промокод: <code>{promo}</code>" if promo else ""
+    benefit_line = (
+        f"\n🎉 Выгода за срок: {_rub(pricing['benefit'])} ₽"
+        if pricing["benefit"]
+        else ""
+    )
     sent = await msg_for.answer(
         text=(
-            f"💳 <b>Способ оплаты</b>\n\n"
-            f"Тариф «{plan.name}» · {n} устройств{promo_line}\n\n"
-            f"Выберите способ — и проверьте итог перед оплатой."
+            "💳 <b>Способ оплаты</b>\n\n"
+            f"Тариф «{t.name if t else '—'}» · {months_label(months)} · {devices} устр.\n"
+            f"К оплате: <b>{_rub(amount)} ₽</b>{benefit_line}{promo_line}\n\n"
+            "Выберите способ — и проверьте итог перед оплатой."
         ),
         reply_markup=kb.as_markup(),
     )
@@ -460,7 +706,6 @@ async def buy_payment_pick(callback: CallbackQuery, state: FSMContext):
     pid = callback.data.split(":")[2]
     data = await state.get_data()
     await state.update_data(payment=pid)
-    label = dict(PAYMENT_METHODS).get(pid, pid)
 
     # отмечаем выбор прямо в сообщении шага оплаты, ничего лишнего не шлём
     msg_id = data.get("payment_msg")
@@ -482,20 +727,27 @@ async def buy_payment_pick(callback: CallbackQuery, state: FSMContext):
 async def buy_checkout(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     data = await state.get_data()
-    plan = await get_plan(data.get("plan_key", ""))
-    n = data.get("devices", 3)
+    t = await get_miniapp_tariff(data.get("tier", ""))
+    if not t:
+        await state.clear()
+        await callback.message.answer("⚠️ Тариф не найден. Оформите заказ заново.")
+        return
+
+    months = int(data.get("months", 1))
+    devices = int(data.get("devices", (t.devices or 1)))
+    traffic_gb = data.get("traffic_gb", t.base_gb)
+    lte_gb = data.get("lte_gb", t.lte_gb)
     promo = data.get("promo")
     pid = data.get("payment")
-    is_gift = data.get("gift", False)
+    is_gift = bool(data.get("gift", False))
     pay_label = dict(PAYMENT_METHODS).get(pid, "не выбран")
+    plan_key = months_key(months)
 
     promo_obj = None
     if promo:
-        if not plan:
-            await state.clear()
-            await callback.message.answer("⚠️ Тариф не найден. Оформите заказ заново.")
-            return
-        promo_obj, promo_err = await validate_promo(promo, callback.from_user.id, plan.key)
+        promo_obj, promo_err = await validate_promo(
+            promo, callback.from_user.id, plan_key
+        )
         if promo_err or not promo_obj:
             await state.clear()
             await callback.message.answer(
@@ -504,19 +756,15 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
             )
             return
 
-    # итоговая сумма с учётом скидочных промокодов (unlimited цену не меняет)
-    amount = float(plan.price) if plan else 0.0
-    if promo_obj and promo_obj.kind == "percent":
-        amount = round(amount * (1 - min(100.0, float(promo_obj.value)) / 100), 2)
-    elif promo_obj and promo_obj.kind == "fixed":
-        amount = max(0.0, round(amount - float(promo_obj.value), 2))
+    amount, pricing = _order_amount(data, t, promo_obj)
 
     # реферальный баланс — покажем, сколько доступно списать
     u = await get_user(callback.from_user.id)
     bonus = float(u.referral_balance or 0) if u else 0.0
     bonus_line = (
         f"\n💰 Реферальный бонус: <b>{bonus:,.2f} ₽</b> — будет списан при оплате"
-        if bonus > 0 else ""
+        if bonus > 0
+        else ""
     )
 
     kb = InlineKeyboardBuilder()
@@ -537,24 +785,25 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
     await callback.message.answer(
         text=(
             f"{title}\n\n"
-            f"Тариф: <b>{plan.name if plan else '—'}</b>\n"
-            f"Устройств: <b>{n}</b>\n"
+            f"Тариф: <b>{t.name}</b>\n"
+            f"Срок: <b>{months_label(months)}</b>\n"
+            f"Устройств: <b>{devices}</b>\n"
             f"Способ оплаты: <b>{pay_label}</b>"
             + (f"\nПромокод: <code>{promo}</code>" if promo else "")
             + bonus_line + "\n\n"
+            f"К оплате: <b>{_rub(amount)} ₽</b>\n"
             "🔄 Создаём платёж в Platega..."
-            f"<i>Ожидайте, ваш счёт составит {amount:.0f}₽</i>"
         ),
         reply_markup=InlineKeyboardBuilder().button(
             text="⏳ Подождите",
-            callback_data="buy:checking"
+            callback_data="buy:checking",
         ).adjust(1).as_markup(),
     )
 
     try:
         from database import create_payment
         result = await create_payment(
-            callback.from_user.id, plan.key, amount, pid or "sbp"
+            callback.from_user.id, plan_key, amount, pid or "sbp"
         )
 
         # Резервируем промокод под конкретный заказ. Если не вышло —
@@ -579,44 +828,49 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
                 )
                 return
 
-        # Сохраняем gift флаг (и devices) в метаданные платежа
+        # Метаданные в том же формате, что пишет мини-приложение:
+        # plan_key — ключ срока из plans, plan_id — тариф из miniapp_tariffs.
+        # По ним сайт/вебхук активирует подписку и Remnawave.
         from database import SessionMaker, Payment
         from sqlalchemy import update
         import json
+        meta = {
+            "plan_key": plan_key,
+            "plan_id": t.key,
+            "months": months,
+            "devices": devices,
+            "traffic_gb": traffic_gb,
+            "lte_gb": lte_gb,
+            "is_gift": is_gift,
+            "buyer_id": callback.from_user.id,
+            "payment_method": pid or "sbp",
+            "source": "bot",
+        }
+        if promo_obj:
+            meta["promo_code"] = promo_obj.code
+            if promo_obj.kind == "unlimited":
+                meta.update({"unlimited": True, "traffic_gb": None, "lte_gb": None})
         async with SessionMaker() as session:
             await session.execute(
                 update(Payment)
-                .where(Payment.order_id == result['order_id'])
-                .values(meta=json.dumps({
-                    "plan_key": plan.key,
-                    "devices": n,
-                    "is_gift": is_gift,
-                    "buyer_id": callback.from_user.id,
-                    "payment_method": pid or "sbp",
-                    **({"promo_code": promo_obj.code} if promo_obj else {}),
-                    # безлимитный промокод: null в traffic_gb = без лимита
-                    **(
-                        {"unlimited": True, "traffic_gb": None, "lte_gb": None}
-                        if promo_obj and promo_obj.kind == "unlimited"
-                        else {}
-                    ),
-                }))
+                .where(Payment.order_id == result["order_id"])
+                .values(meta=json.dumps(meta))
             )
             await session.commit()
 
         await callback.message.answer(
             text=(
                 "✅ <b>Счёт Platega создан</b>\n\n"
-                f"💰 Сумма: {plan.price:.2f}₽\n"
+                f"💰 Сумма: {amount:.2f}₽\n"
                 f"🆔 ID платежа: {result['payment_id']}\n\n"
                 "После оплаты нажмите «Проверить оплату».\n"
                 f"🔗 <a href=\"{result['payment_url']}\">{result['payment_url']}</a>"
             ),
             reply_markup=InlineKeyboardBuilder().button(
                 text="🔍 Проверить оплату",
-                callback_data=f"buy:verify:{result['payment_id']}"
+                callback_data=f"buy:verify:{result['payment_id']}",
             ).adjust(1).as_markup(),
-            parse_mode="HTML"
+            parse_mode="HTML",
         )
     except Exception as e:
         await callback.message.answer(
@@ -990,7 +1244,7 @@ async def gifts_menu(callback: CallbackQuery, state: FSMContext):
             "Выберите тариф — получатель активирует подарок по ссылке.\n\n"
             "<b>Шаг 1 из 3</b> — выберите тариф:"
         ),
-        kb=await _kb_plans(),
+        kb=await _kb_tariffs(),
     )
 
 

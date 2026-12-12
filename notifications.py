@@ -70,7 +70,13 @@ def site_url(s: Settings | None) -> str | None:
 
 
 def miniapp_visible(s: Settings | None) -> bool:
-    """Мини-приложение не зависит от видимости веб-сайта."""
+    """Мини-приложение не зависит от видимости веб-сайта.
+
+    В автономном режиме мини-приложение отключается вместе с сайтом:
+    остаётся только сам бот.
+    """
+    if s is not None and is_autonomous(s):
+        return False
     return bool((settings.miniapp_url or "").strip())
 
 
