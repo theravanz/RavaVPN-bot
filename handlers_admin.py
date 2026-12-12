@@ -62,7 +62,7 @@ CANCEL_HINT = "\n\n<i>Для отмены отправьте -</i>"
 MODES = [
     ("hybrid", "🔀 Гибрид — бот и сайт работают вместе"),
     ("assistant", "🌐 Помощник сайту — только вход по коду"),
-    ("autonomous", "🤖 Автономный — сайт не участвует"),
+    ("autonomous", "🤖 Автономный — только бот, без сайта"),
 ]
 
 
@@ -126,20 +126,51 @@ async def stub_sections(callback: CallbackQuery):
 
 # ========= СТАТИСТИКА =========
 @router.callback_query(F.data == "adm:mode")
-async def admin_mode_cycle(callback: CallbackQuery):
-    """Циклическое переключение режима работы бота."""
+async def admin_mode_menu(callback: CallbackQuery):
+    """Выбор режима работы бота: явно, без переключения по кругу."""
+    await callback.answer()
     s = await get_settings()
     current = getattr(s, "bot_mode", "hybrid")
-    idx = next((i for i, (k, _) in enumerate(MODES) if k == current), 0)
-    new_key, new_label = MODES[(idx + 1) % len(MODES)]
+
+    kb = InlineKeyboardBuilder()
+    for key, label in MODES:
+        kb.button(
+            text=("✅ " if key == current else "") + label,
+            callback_data=f"adm:mode:set:{key}",
+        )
+    kb.button(text="⬅️ Назад", callback_data="adm:main")
+    kb.adjust(1)
+
+    await _render(
+        callback.message,
+        (
+            "🧭 <b>Режим работы бота</b>\n\n"
+            "• <b>Гибрид</b> — бот и сайт работают вместе.\n"
+            "• <b>Помощник сайту</b> — в боте только вход по коду.\n"
+            "• <b>Автономный</b> — только бот, сайт не используется. "
+            "Мини-приложение продолжает работать.\n\n"
+            "Выберите режим:"
+        ),
+        kb.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("adm:mode:set:"))
+async def admin_mode_set(callback: CallbackQuery):
+    """Сохранить выбранный режим работы бота."""
+    key = callback.data.rsplit(":", 1)[-1]
+    labels = dict(MODES)
+    if key not in labels:
+        await callback.answer("Неизвестный режим", show_alert=True)
+        return
 
     async with SessionMaker() as session:
         st = await session.get(Settings, 1)
         if st:
-            st.bot_mode = new_key
+            st.bot_mode = key
             await session.commit()
 
-    await callback.answer(f"Режим: {new_label}", show_alert=True)
+    await callback.answer(f"Режим: {labels[key]}", show_alert=True)
     await _render(callback.message, await _panel_text(), admin_main_kb())
 
 
@@ -1273,7 +1304,10 @@ async def cus_site(callback: CallbackQuery):
             f"Мини-приложение: <b>{app_status}</b>\n\n"
             "Этот переключатель управляет только веб-сайтом. Если выключить, "
             "клиенты не увидят ни одной ссылки и упоминания сайта, но "
-            "мини-приложение продолжит работать и останется главным меню бота.\n\n"
+            "мини-приложение продолжит работать и останется главным меню бота.\n"
+            "Меню и покупки в боте при этом не пропадают.\n\n"
+            "Полностью отключить сайт (автономный режим) можно отдельно: "
+            "🧭 Режим работы бота.\n\n"
             "Уведомления и покупки продолжают работать."
         ),
         site_mode_kb(s),

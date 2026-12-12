@@ -31,6 +31,7 @@ from database import (
     get_plan,
     get_settings,
     get_user,
+    is_autonomous,
     latest_user_subscription,
     latest_paid_meta,
     user_wallet_balance,
@@ -44,7 +45,16 @@ DEFAULT_SUPPORT_URL = "https://t.me/ravavpnhelp"
 # ========= ОБЩИЕ ХЕЛПЕРЫ =========
 
 def site_visible(s: Settings | None) -> bool:
-    return bool(getattr(s, "site_enabled", True)) if s else True
+    """Показывать ли клиенту сайт.
+
+    Автономный режим полностью отключает сайт, а site_enabled лишь скрывает
+    ссылки (мини-приложение при этом продолжает работать).
+    """
+    if not s:
+        return True
+    if is_autonomous(s):
+        return False
+    return bool(getattr(s, "site_enabled", True))
 
 
 def site_url(s: Settings | None) -> str | None:
