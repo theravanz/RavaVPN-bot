@@ -12,7 +12,7 @@ from aiogram.enums import ParseMode
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiogram.types import LinkPreviewOptions, MenuButtonDefault, MenuButtonWebApp, WebAppInfo
 
-from database import init_db, get_settings
+from database import init_db, get_settings, is_autonomous
 from web_client import outbox_worker
 from handlers_admin import router as admin_router
 from handlers_user import router as user_router
@@ -82,15 +82,17 @@ async def on_startup(bot: Bot):
     _spawn(notification_worker(bot))
 
     # Кнопка меню (слева от поля ввода) открывает Telegram Mini App на всех ботах.
-    # Мини-приложение не зависит от видимости веб-сайта.
+    # Мини-приложение не зависит от видимости веб-сайта, но в автономном
+    # режиме отключается: там работает только сам бот.
     s = await get_settings()
+    mini_app_enabled = bool(settings.miniapp_url) and not is_autonomous(s)
     for target_bot in all_bots:
         try:
             me = await target_bot.get_me()
             BOT_META[target_bot.id] = (me.first_name or "", me.username or "")
         except Exception as e:  # noqa: BLE001
             logging.warning(f"Не удалось получить get_me для бота {target_bot.id}: {e}")
-        if settings.miniapp_url:
+        if mini_app_enabled:
             try:
                 await target_bot.set_chat_menu_button(
                     menu_button=MenuButtonWebApp(

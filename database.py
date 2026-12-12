@@ -915,12 +915,12 @@ async def create_payment(
             "order_id": order_id,
         }
 
-    # В автономном режиме после оплаты возвращаем в мини-приложение,
-    # а не на сайт: он в этом режиме не используется.
-    if is_autonomous(await get_settings()) and settings.miniapp_url:
-        app_url = settings.miniapp_url
-        success_path = "/?payment=success"
-        failed_path = "/?payment=failed"
+    # В автономном режиме ни сайта, ни мини-приложения нет: после оплаты
+    # возвращаем пользователя в Telegram-бота.
+    if is_autonomous(await get_settings()):
+        app_url = f"https://t.me/{settings.bot_username}"
+        success_path = ""
+        failed_path = ""
     else:
         app_url = settings.web_app_url or "https://rava.vpn"
         success_path = "/dashboard?payment=success"
