@@ -1562,7 +1562,7 @@ async def cus_tz_set(callback: CallbackQuery):
 @router.callback_query(F.data.startswith("cus:tgl:"))
 async def cus_toggle(callback: CallbackQuery):
     field = callback.data.split(":")[2]
-    allowed = {"roulette_enabled", "gifts_enabled"}
+    allowed = {"roulette_enabled", "gifts_enabled", "own_vpn_enabled"}
     if field not in allowed:
         await callback.answer("⛔ Недоступно", show_alert=True)
         return
