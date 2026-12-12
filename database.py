@@ -676,17 +676,22 @@ async def get_user(tg_id: int) -> User | None:
 
 
 async def get_active_subscription(tg_id: int) -> Subscription | None:
-    """Получить активную подписку пользователя."""
+    """Получить активную подписку пользователя.
+
+    У пользователя теоретически может быть несколько активных записей
+    (например, после повторных покупок), поэтому берём самую позднюю.
+    """
     from sqlalchemy import select
     from datetime import datetime
     async with SessionMaker() as session:
-        result = await session.execute(
+        return (await session.scalars(
             select(Subscription)
             .where(Subscription.user_id == tg_id)
             .where(Subscription.status == "active")
             .where(Subscription.expires_at > datetime.utcnow())
-        )
-        return result.scalar_one_or_none()
+            .order_by(Subscription.expires_at.desc())
+            .limit(1)
+        )).first()
 
 
 async def find_user_by_ref_code(code: str) -> User | None:
