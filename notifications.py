@@ -39,7 +39,7 @@ from database import (
 
 log = logging.getLogger(__name__)
 
-DEFAULT_SUPPORT_URL = "https://t.me/ravavpnhelp"
+DEFAULT_SUPPORT_URL = "https://t.me/ravaconnecthelp"
 
 
 # ========= ОБЩИЕ ХЕЛПЕРЫ =========

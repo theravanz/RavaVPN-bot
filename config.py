@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     # Адрес Telegram Mini App (SvelteKit). Пусто — кнопка приложения не показывается.
     miniapp_url: str = "https://app.ravaconnect.space"
     telegram_auth_secret: str = ""
-    bot_username: str = "RavaVPN_bot"  # для реферальных deep-link'ов
+    bot_username: str = "RAVACONNECT_bot"  # для реферальных deep-link'ов
 
     # Platega API credentials
     PLATEGA_API_URL: str = "https://app.platega.io/transaction/process"
