@@ -238,6 +238,11 @@ class User(Base):
     referral_spent: Mapped[float] = mapped_column(Numeric(10, 2), default=0)
     # собственный кошелёк: пополняется через Platega, тратится на подписки
     wallet_balance: Mapped[float] = mapped_column(Numeric(10, 2), default=0)
+    # бот, в котором пользователь последний раз совершал действие:
+    # уведомления шлём именно через него
+    bot_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # язык интерфейса клиента: ru | en
+    lang: Mapped[str] = mapped_column(String(2), default="ru")
 
 
 # ========= OUTBOX: события для сайта при недоступности =========
@@ -323,6 +328,8 @@ def _add_missing_columns(sync_conn):
         "referral_balance": "Numeric(10,2) NOT NULL DEFAULT 0",
         "referral_spent": "Numeric(10,2) NOT NULL DEFAULT 0",
         "wallet_balance": "Numeric(10,2) NOT NULL DEFAULT 0",
+        "bot_id": "BIGINT NULL",
+        "lang": "VARCHAR(2) NOT NULL DEFAULT 'ru'",
     }
     for name, ddl in users_new.items():
         if name not in ucols:
@@ -643,17 +650,41 @@ async def set_promo_redemption(order_id: str, status: str) -> None:
         await session.commit()
 
 
-async def upsert_user(tg_id: int, username: str | None) -> bool:
+async def upsert_user(
+    tg_id: int, username: str | None, bot_id: int | None = None
+) -> bool:
     """Создать/обновить пользователя. True — пользователь появился впервые."""
     async with SessionMaker() as session:
         user = await session.get(User, tg_id)
         created = user is None
         if created:
-            session.add(User(id=tg_id, username=username))
+            session.add(User(id=tg_id, username=username, bot_id=bot_id))
         else:
             user.username = username
+            if bot_id:
+                user.bot_id = bot_id
         await session.commit()
+        if bot_id:
+            _bot_id_cache[tg_id] = bot_id
         return created
+
+
+# Кэш последнего бота пользователя: не пишем в БД на каждый апдейт.
+_bot_id_cache: dict[int, int] = {}
+
+
+async def remember_user_bot(tg_id: int, bot_id: int) -> None:
+    """Запомнить бота, в котором пользователь совершил действие."""
+    if not tg_id or not bot_id:
+        return
+    if _bot_id_cache.get(tg_id) == bot_id:
+        return
+    async with SessionMaker() as session:
+        user = await session.get(User, tg_id)
+        if user and user.bot_id != bot_id:
+            user.bot_id = bot_id
+            await session.commit()
+    _bot_id_cache[tg_id] = bot_id
 
 
 async def is_user_banned(tg_id: int) -> bool:
