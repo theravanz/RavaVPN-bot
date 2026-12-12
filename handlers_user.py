@@ -107,9 +107,9 @@ TG_SUPPORT_URL = "https://t.me/ravaconnecthelp"
 TG_SUPPORT_LABEL = "Написать в поддержку"
 
 PAYMENT_METHODS = [
-    ("sbp", "🅿️ Platega · СБП"),
-    ("crypto", "🪙 Platega · Криптовалюта"),
-    ("cispay", "💳 CISPay (скоро)"),
+    ("sbp", "PLATEGA - СБП"),
+    ("card", "PLATEGA - карта"),
+    ("crypto", "PLATEGA - крипта"),
 ]
 
 SECTION_NAMES = {
