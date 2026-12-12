@@ -22,7 +22,7 @@ import aiohttp
 from sqlalchemy import select
 
 from config import settings
-from database import OutboxEvent, SessionMaker, get_settings
+from database import OutboxEvent, SessionMaker, get_settings, is_autonomous
 
 log = logging.getLogger(__name__)
 
@@ -81,7 +81,7 @@ async def web_post(kind: str, path: str, payload: dict) -> str:
     """
     eid = new_event_id()
     s = await get_settings()
-    if getattr(s, "bot_mode", "hybrid") == "autonomous":
+    if is_autonomous(s):
         return await enqueue_event(kind, payload, eid)
 
     ok = await _post(path, {"eventId": eid, "kind": kind, **payload})
@@ -92,7 +92,7 @@ async def web_post(kind: str, path: str, payload: dict) -> str:
 
 async def _flush_outbox() -> int:
     s = await get_settings()
-    if getattr(s, "bot_mode", "hybrid") == "autonomous":
+    if is_autonomous(s):
         return 0
 
     async with SessionMaker() as session:
@@ -137,7 +137,7 @@ async def outbox_worker():
 async def fetch_web_stats(tg_id: int) -> dict | None:
     """GET /api/referrals/stats — best-effort, None при недоступности."""
     s = await get_settings()
-    if getattr(s, "bot_mode", "hybrid") == "autonomous":
+    if is_autonomous(s):
         return None
     url = f"{settings.web_api_url}/api/referrals/stats?tgId={tg_id}"
     headers = {"x-bot-secret": settings.telegram_auth_secret}
@@ -155,9 +155,12 @@ async def fetch_vpn_overview(tg_id: int) -> dict | None:
     """
     Данные Remnawave через сайт: срок, лимит устройств, HWID.
 
-    Внутренний запрос по x-bot-secret. Если сайт/панель недоступны —
-    None, фоновые уведомления о новых устройствах просто пропускаются.
+    Внутренний запрос по x-bot-secret. Если сайт/панель недоступны или
+    бот работает автономно — None, фоновые уведомления пропускаются.
     """
+    s = await get_settings()
+    if is_autonomous(s):
+        return None
     if not settings.web_api_url or not settings.telegram_auth_secret:
         return None
     url = f"{settings.web_api_url}/api/bot/vpn/overview?tgId={tg_id}"

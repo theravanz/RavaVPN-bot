@@ -12,30 +12,26 @@ MODE_ASSISTANT = "assistant"  # бот — только помощник сай�
 def main_menu_keyboard(s: Settings):
     kb = InlineKeyboardBuilder()
     show_site = bool(getattr(s, "site_enabled", True))
+    mode = getattr(s, "bot_mode", "hybrid")
     app = miniapp_url(s)
 
     if app:
         # Первая кнопка — запуск мини-приложения (личный кабинет в Telegram).
-        # Работает независимо от того, показываем ли мы веб-сайт.
+        # Мини-приложение — отдельный интерфейс: работает всегда, независимо
+        # от видимости веб-сайта и от режима работы бота.
         kb.button(text="🚀 Открыть приложение", web_app=WebAppInfo(url=app))
 
-    if getattr(s, "bot_mode", "hybrid") == MODE_ASSISTANT:
+    if mode == MODE_ASSISTANT:
         if show_site:
             # режим «помощник сайту»: вся функциональность — на сайте
             kb.button(text="🌐 Открыть личный кабинет", url=_site_url(s))
-        # Если сайт скрыт, но мини-приложение есть — оставляем только его
-        # и INFO, чтобы бот не показывал «обычное» меню.
         if show_site or app:
             kb.button(text="ℹ️ INFO", callback_data="menu:info")
-            kb.adjust(1)
-            return kb.as_markup()
-
-    if not show_site and app:
-        # Сайт скрыт от клиентов → бот работает как оболочка мини-приложения.
-        kb.button(text="ℹ️ INFO", callback_data="menu:info")
         kb.adjust(1)
         return kb.as_markup()
 
+    # hybrid и autonomous: у бота всегда есть его собственное меню.
+    # Выключение сайта скрывает только ссылки на сайт, но не разделы бота.
     kb.button(text="💎 Подписка", callback_data="menu:subscribe")
     kb.button(text="👥 Реф. программа", callback_data="menu:referral")
     if s.roulette_enabled:

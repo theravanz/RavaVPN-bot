@@ -872,6 +872,11 @@ async def devices_menu(callback: CallbackQuery):
             lines.append("")
             lines.append(f"👥 Занято: <b>{len(items)} из {limit}</b>")
         text = "\n".join(lines)
+    elif app:
+        text = (
+            "📱 <b>Мои устройства</b>\n\n"
+            "Управление устройствами доступно в мини-приложении."
+        )
     else:
         text = (
             "📱 <b>Мои устройства</b>\n\n"

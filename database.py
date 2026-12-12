@@ -54,7 +54,7 @@ class Settings(Base):
     device_price_month: Mapped[float] = mapped_column(Numeric(10, 2), default=25)  # при покупке/продлении
     device_price_day: Mapped[float] = mapped_column(Numeric(10, 2), default=1)     # добавление к активной
 
-    # режим работы: autonomous | online | hybrid
+    # режим работы: hybrid | assistant | autonomous
     bot_mode: Mapped[str] = mapped_column(String(16), default="hybrid")
 
     # Отображение веб-сайта клиентам. Если выключено — бот нигде не
@@ -398,6 +398,11 @@ async def init_db():
 async def get_settings() -> Settings:
     async with SessionMaker() as session:
         return await session.get(Settings, 1)
+
+
+def is_autonomous(s: Settings | None) -> bool:
+    """Бот полностью автономен: сайт и его API не используются."""
+    return bool(s) and getattr(s, "bot_mode", "hybrid") == "autonomous"
 
 
 async def get_plans() -> list[Plan]:
@@ -905,7 +910,16 @@ async def create_payment(
             "order_id": order_id,
         }
 
-    app_url = settings.web_app_url or "https://rava.vpn"
+    # В автономном режиме после оплаты возвращаем в мини-приложение,
+    # а не на сайт: он в этом режиме не используется.
+    if is_autonomous(await get_settings()) and settings.miniapp_url:
+        app_url = settings.miniapp_url
+        success_path = "/?payment=success"
+        failed_path = "/?payment=failed"
+    else:
+        app_url = settings.web_app_url or "https://rava.vpn"
+        success_path = "/dashboard?payment=success"
+        failed_path = "/plans?payment=failed"
     if not app_url.startswith("http"):
         app_url = f"https://{app_url}"
 
@@ -916,8 +930,8 @@ async def create_payment(
             "currency": "RUB",
         },
         "description": f"Подписка RavaVPN · {plan_key}",
-        "return": f"{app_url.rstrip('/')}/dashboard?payment=success",
-        "failedUrl": f"{app_url.rstrip('/')}/plans?payment=failed",
+        "return": f"{app_url.rstrip('/')}{success_path}",
+        "failedUrl": f"{app_url.rstrip('/')}{failed_path}",
         "payload": order_id,
         "orderId": order_id,
         "metadata": {
@@ -987,6 +1001,9 @@ async def _notify_web_payment_created(
     tg_id: int,
 ) -> None:
     """Уведомляем сайт о созданном платеже (best-effort)."""
+    s = await get_settings()
+    if is_autonomous(s):
+        return
     if not (
         settings.web_api_url
         and settings.web_api_url.startswith("http")
