@@ -158,7 +158,9 @@ async def cmd_start(message: Message, command: CommandObject = None):
         )
         return
 
-    created = await upsert_user(message.from_user.id, message.from_user.username)
+    created = await upsert_user(
+        message.from_user.id, message.from_user.username, message.bot.id
+    )
     if created:
         await log_new_user(
             message.bot,
@@ -1384,6 +1386,18 @@ async def handle_auth_callback(callback: CallbackQuery):
 @router.message(Command("menu"))
 async def cmd_menu(message: Message):
     await send_main_menu(message)
+
+
+@router.callback_query(F.data == "menu:lang")
+async def menu_lang(callback: CallbackQuery):
+    """Переключение языка интерфейса: RU ↔ EN."""
+    from i18n import EN, toggle_lang
+
+    lang = await toggle_lang(callback.from_user.id)
+    await callback.answer(
+        "Language: English" if lang == EN else "Язык: русский", show_alert=False
+    )
+    await send_main_menu(callback.message)
 
 
 @router.callback_query(F.data == "menu:back")

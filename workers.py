@@ -54,6 +54,7 @@ from notifications import (
     send_user,
     subscription_kb,
 )
+from bot_pool import bot_for_user
 from web_client import fetch_vpn_overview
 
 log = logging.getLogger(__name__)
@@ -78,7 +79,8 @@ async def log_new_user(bot: Bot, tg_id: int, username: str | None = None) -> Non
             "🆕 <b>Новый пользователь</b>\n\n"
             f"👤 <a href=\"tg://user?id={tg_id}\">{tg_id}</a>{uname}"
         )
-    await send_admin(bot, text, kind="new_user")
+    target_bot = await bot_for_user(tg_id, bot)
+    await send_admin(target_bot, text, kind="new_user")
     await mark_notified(key, "new_user", tg_id)
 
 
@@ -141,6 +143,7 @@ async def notify_paid_payments(bot: Bot) -> None:
         meta = await _meta(payment)
         method = meta.get("payment_method") or meta.get("method")
         s = await get_settings()
+        target_bot = await bot_for_user(user.id, bot)
 
         if payment.kind == "subscription":
             sub = await latest_user_subscription(user.id)
@@ -158,9 +161,9 @@ async def notify_paid_payments(bot: Bot) -> None:
                 text = await build_purchase_text(user.id, float(payment.amount))
                 label, _, _ = await plan_context(user.id, sub.plan)
 
-            await send_user(bot, user.id, text, subscription_kb(s))
+            await send_user(target_bot, user.id, text, subscription_kb(s))
             await send_admin(
-                bot,
+                target_bot,
                 build_payment_admin(
                     user,
                     amount=float(payment.amount),
@@ -172,13 +175,13 @@ async def notify_paid_payments(bot: Bot) -> None:
             )
         else:
             await send_user(
-                bot,
+                target_bot,
                 user.id,
                 await build_topup_text(user.id, float(payment.amount)),
                 subscription_kb(s),
             )
             await send_admin(
-                bot,
+                target_bot,
                 build_payment_admin(
                     user,
                     amount=float(payment.amount),
@@ -218,16 +221,17 @@ async def notify_failed_payments(bot: Bot) -> None:
             continue
 
         # Клиенту — только про крипту: остальные отказы он видит в интерфейсе.
+        target_bot = await bot_for_user(user.id, bot)
         if method == "crypto":
             s = await get_settings()
             await send_user(
-                bot,
+                target_bot,
                 user.id,
                 build_crypto_failed_text(s),
                 pay_kb(s, payment.payment_url),
             )
         await send_admin(
-            bot,
+            target_bot,
             build_payment_failed_admin(user, float(payment.amount), method or None),
             kind="payment_failed",
         )
@@ -278,7 +282,7 @@ async def remind_pending_payments(bot: Bot) -> None:
 
         s = await get_settings()
         await send_user(
-            bot,
+            await bot_for_user(user.id, bot),
             user.id,
             build_payment_reminder_text(float(fresh.amount), label),
             pay_kb(s, fresh.payment_url),
@@ -311,7 +315,11 @@ async def notify_new_subscriptions(bot: Bot) -> None:
             await mark_notified(key, "subscription", sub.user_id)
             continue
         label, _, _ = await plan_context(user.id, sub.plan)
-        await send_admin(bot, build_subscription_admin(user, sub, label), kind="subscription")
+        await send_admin(
+            await bot_for_user(user.id, bot),
+            build_subscription_admin(user, sub, label),
+            kind="subscription",
+        )
         await mark_notified(key, "subscription", user.id)
 
 
@@ -344,7 +352,7 @@ async def notify_expiring(bot: Bot) -> None:
 
         text = await build_expiring_text(user.id, sub, stage)
         await send_user(
-            bot,
+            await bot_for_user(user.id, bot),
             user.id,
             text,
             subscription_kb(s, manage_label="💰 Продлить подписку"),
@@ -425,7 +433,9 @@ async def check_new_devices(bot: Bot) -> None:
                 text = await build_device_text(
                     user.id, device, free=free, limit=limit
                 )
-                await send_user(bot, user.id, text, device_kb(s))
+                await send_user(
+                    await bot_for_user(user.id, bot), user.id, text, device_kb(s)
+                )
 
         await save_device_snapshot(user.id, current, limit)
 

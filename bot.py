@@ -14,6 +14,8 @@ from aiogram.types import LinkPreviewOptions, MenuButtonDefault, MenuButtonWebAp
 
 from database import init_db, get_settings, is_autonomous
 from web_client import outbox_worker
+from bot_pool import BotOriginMiddleware, register_bots
+from i18n import TranslatingSession
 from handlers_admin import router as admin_router
 from handlers_user import router as user_router
 from config import settings, get_mirror_tokens, BOT_META
@@ -38,6 +40,7 @@ if not BOT_TOKEN:
 def _make_bot(token: str) -> Bot:
     b = Bot(
         token=token,
+        session=TranslatingSession(),
         default=DefaultBotProperties(
             parse_mode=ParseMode.HTML,
             link_preview=LinkPreviewOptions(is_disabled=True),
@@ -50,8 +53,11 @@ def _make_bot(token: str) -> Bot:
 bot = _make_bot(BOT_TOKEN)
 mirror_bots = [_make_bot(t) for t in get_mirror_tokens() if t != BOT_TOKEN]
 all_bots = [bot, *mirror_bots]
+register_bots(all_bots)
 
 dp = Dispatcher()
+dp.message.middleware(BotOriginMiddleware())
+dp.callback_query.middleware(BotOriginMiddleware())
 
 dp.include_router(admin_router)
 dp.include_router(user_router)
