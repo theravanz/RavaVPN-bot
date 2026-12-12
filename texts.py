@@ -3,7 +3,7 @@ from database import Settings
 
 def get_brand(target_bot, s) -> tuple[str, str]:
     from config import settings as cfg
-    default_name = (s.bot_name if s and getattr(s, "bot_name", None) else "RavaVPN")
+    default_name = (s.bot_name if s and getattr(s, "bot_name", None) else "RAVACONNECT")
     default_user = cfg.bot_username
     if target_bot is None:
         return default_name, default_user

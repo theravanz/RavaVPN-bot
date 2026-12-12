@@ -11,12 +11,15 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import settings
 from database import (
     SessionMaker, User,
+    MAX_TRANSACTION_RUB,
+    PaymentUnavailable,
     attach_referral, ensure_referral_code, find_user_by_ref_code,
     get_miniapp_tariff, get_miniapp_tariffs,
-    get_plan, get_settings, get_user, reserve_promo,
+    get_plan, get_settings, get_user, platega_configured, reserve_promo,
     set_promo_redemption, upsert_user, validate_promo,
 )
 from keyboards import main_menu_keyboard
+from legal_docs import DOC_BUTTONS, get_doc
 from pricing import (
     MONTHS,
     custom_monthly,
@@ -100,7 +103,7 @@ async def _assistant_guard(callback: CallbackQuery) -> bool:
     return True
 
 
-TG_SUPPORT_URL = "https://t.me/ravavpnhelp"
+TG_SUPPORT_URL = "https://t.me/ravaconnecthelp"
 TG_SUPPORT_LABEL = "Написать в поддержку"
 
 PAYMENT_METHODS = [
@@ -247,6 +250,7 @@ async def referral_menu(callback: CallbackQuery):
 
 class BuyFSM(StatesGroup):
     promo = State()          # ждём текст промокода
+    email = State()          # ждём email для чека
     payment = State()        # выбранный способ оплаты запоминаем в data
 
 
@@ -329,7 +333,7 @@ def _custom_text(t, traffic_idx: int, lte_idx: int, devices: int) -> str:
     return (
         "💎 <b>Сборка CUSTOM</b>\n\n"
         f"📶 Трафик: <b>{_step_label(traffic)}</b>\n"
-        f"📡 LTE: <b>{_step_label(lte)}</b>\n"
+        f"📡 Выделенный канал: <b>{_step_label(lte)}</b>\n"
         f"💻 Устройств: <b>{devices}</b>\n\n"
         f"Итого: <b>{_rub(monthly)} ₽/мес</b>\n\n"
         "<i>Настройте параметры и выберите срок.</i>"
@@ -347,7 +351,7 @@ def _custom_kb(t, traffic_idx: int, lte_idx: int, devices: int):
         callback_data=f"buy:cust:traffic:{next_traffic}",
     )
     kb.button(
-        text=f"📡 LTE: {_step_label(lte[lte_idx])} ▸",
+        text=f"📡 Выделенный канал: {_step_label(lte[lte_idx])} ▸",
         callback_data=f"buy:cust:lte:{next_lte}",
     )
     kb.button(text="➖", callback_data=f"buy:cust:dev:{max(1, devices - 1)}")
@@ -509,7 +513,7 @@ async def buy_tier(callback: CallbackQuery, state: FSMContext):
 
     monthly = float(t.monthly_price or 0)
     traffic = traffic_label(t.base_gb)
-    lte = f" · LTE {t.lte_gb} ГБ" if t.lte_gb else ""
+    lte = f" · Выделенный канал {t.lte_gb} ГБ" if t.lte_gb else ""
     text = (
         f"💎 <b>{t.name}</b> — {_rub(monthly)} ₽/мес\n\n"
         f"📶 Трафик: {traffic}{lte}\n"
@@ -557,7 +561,7 @@ async def buy_custom(callback: CallbackQuery, state: FSMContext):
         )
         text = (
             f"💎 <b>CUSTOM</b> — {_rub(monthly)} ₽/мес\n\n"
-            f"📶 {_step_label(traffic)} · 📡 LTE {_step_label(lte)} · 💻 {devices} устр.\n\n"
+            f"📶 {_step_label(traffic)} · 📡 Выделенный канал {_step_label(lte)} · 💻 {devices} устр.\n\n"
             "<b>Шаг 2 из 3</b> — выберите срок:"
         )
         await _edit_or_send(callback, text, _duration_kb(t, monthly))
@@ -620,7 +624,7 @@ async def _start_promo_step(callback: CallbackQuery, state: FSMContext):
     await _edit_or_send(
         callback,
         (
-            "🎁 <b>Шаг 3 из 3</b> — промокод.\n\n"
+            "🎁 <b>Шаг 3 из 4</b> — промокод.\n\n"
             f"Тариф «{t.name if t else '—'}» · {months_label(months)} · {devices} устр.\n\n"
             "Если у вас есть промокод — отправьте его следующим сообщением. "
             "Нет — нажмите «Пропустить»."
@@ -650,14 +654,60 @@ async def buy_promo_input(message: Message, state: FSMContext):
         pass
 
     await state.update_data(promo=promo_obj.code)
-    await _show_payment_step(message, state)
+    await _ask_email(message, state)
 
 
 @router.callback_query(F.data == "buy:skip")
 async def buy_promo_skipped(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     await state.update_data(promo=None)
-    await _show_payment_step(callback.message, state)
+    await _ask_email(callback.message, state)
+
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
+
+
+async def _ask_email(msg_for: Message, state: FSMContext):
+    """Обязательный шаг: email для чека и идентификации платежа."""
+    data = await state.get_data()
+    t = await get_miniapp_tariff(data.get("tier", ""))
+    months = int(data.get("months", 1))
+    devices = int(data.get("devices", (t.devices if t else 1) or 1))
+
+    await state.set_state(BuyFSM.email)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="↩️ К тарифам", callback_data="menu:subscribe")
+    kb.adjust(1)
+    sent = await msg_for.answer(
+        text=(
+            "📧 <b>Шаг 4 из 4</b> — email для чека.\n\n"
+            f"Тариф «{t.name if t else '—'}» · {months_label(months)} · {devices} устр.\n\n"
+            "Укажите действующий адрес электронной почты — на него придёт чек, "
+            "и по нему можно будет восстановить платёж.\n\n"
+            "Отправьте email одним сообщением."
+        ),
+        reply_markup=kb.as_markup(),
+    )
+    await state.update_data(email_msg=sent.message_id)
+
+
+@router.message(BuyFSM.email, F.text)
+async def buy_email_input(message: Message, state: FSMContext):
+    email = (message.text or "").strip()
+    if not EMAIL_RE.match(email):
+        await message.answer(
+            "⚠️ Похоже, это не email. Отправьте адрес в формате <code>name@example.com</code>."
+        )
+        return
+
+    data = await state.get_data()
+    try:
+        await message.bot.delete_message(message.chat.id, data.get("email_msg"))
+    except Exception:
+        pass
+
+    await state.update_data(email=email)
+    await _show_payment_step(message, state)
 
 
 async def _show_payment_step(msg_for: Message, state: FSMContext):
@@ -666,6 +716,7 @@ async def _show_payment_step(msg_for: Message, state: FSMContext):
     months = int(data.get("months", 1))
     devices = int(data.get("devices", (t.devices if t else 1) or 1))
     promo = data.get("promo")
+    email = data.get("email") or ""
 
     promo_obj = None
     if promo:
@@ -679,21 +730,28 @@ async def _show_payment_step(msg_for: Message, state: FSMContext):
     kb = InlineKeyboardBuilder()
     for pid, label in PAYMENT_METHODS:
         kb.button(text=label, callback_data=f"buy:pay:{pid}")
-    kb.button(text="✅ К оплате", callback_data="buy:checkout")
+    kb.button(text="✅ Оплатить", callback_data="buy:checkout")
     kb.adjust(1)
 
     promo_line = f"\n🎟 Промокод: <code>{promo}</code>" if promo else ""
+    email_line = f"\n📧 Чек на: <code>{email}</code>" if email else ""
     benefit_line = (
         f"\n🎉 Выгода за срок: {_rub(pricing['benefit'])} ₽"
         if pricing["benefit"]
+        else ""
+    )
+    unavailable_line = (
+        "\n\n⚠️ <i>Оплата временно недоступна — попробуйте позже или напишите в поддержку.</i>"
+        if not platega_configured()
         else ""
     )
     sent = await msg_for.answer(
         text=(
             "💳 <b>Способ оплаты</b>\n\n"
             f"Тариф «{t.name if t else '—'}» · {months_label(months)} · {devices} устр.\n"
-            f"К оплате: <b>{_rub(amount)} ₽</b>{benefit_line}{promo_line}\n\n"
-            "Выберите способ — и проверьте итог перед оплатой."
+            f"К оплате: <b>{_rub(amount)} ₽</b>{benefit_line}{promo_line}{email_line}"
+            f"{unavailable_line}\n\n"
+            "Выберите способ и нажмите «Оплатить»."
         ),
         reply_markup=kb.as_markup(),
     )
@@ -712,7 +770,7 @@ async def buy_payment_pick(callback: CallbackQuery, state: FSMContext):
     kb = InlineKeyboardBuilder()
     for p, lbl in PAYMENT_METHODS:
         kb.button(text=("✅ " if p == pid else "") + lbl, callback_data=f"buy:pay:{p}")
-    kb.button(text="✅ К оплате", callback_data="buy:checkout")
+    kb.button(text="✅ Оплатить", callback_data="buy:checkout")
     kb.adjust(1)
     if msg_id:
         try:
@@ -757,6 +815,50 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
             return
 
     amount, pricing = _order_amount(data, t, promo_obj)
+    email = (data.get("email") or "").strip()
+
+    # email мог потеряться (старое сообщение, перезапуск) — спросим заново
+    if not EMAIL_RE.match(email):
+        await _ask_email(callback.message, state)
+        return
+
+    if amount > MAX_TRANSACTION_RUB:
+        kb = InlineKeyboardBuilder()
+        kb.button(text="⬅️ Изменить срок", callback_data=f"buy:tier:{t.key}")
+        kb.button(text="💎 К тарифам", callback_data="menu:subscribe")
+        kb.adjust(1)
+        await callback.message.answer(
+            text=(
+                "⚠️ <b>Сумма заказа выше лимита</b>\n\n"
+                f"Итог: <b>{_rub(amount)} ₽</b>, а одна транзакция не может быть "
+                f"больше <b>{MAX_TRANSACTION_RUB:,.0f} ₽</b>.\n\n"
+                "Уменьшите срок подписки или параметры тарифа и оформите заказ заново."
+            ),
+            reply_markup=kb.as_markup(),
+        )
+        return
+
+    # платёжный провайдер не подключён — показываем итог и временную заглушку
+    if not platega_configured():
+        kb = InlineKeyboardBuilder()
+        kb.button(text="🔁 Повторить", callback_data="buy:checkout")
+        kb.button(text="💬 Поддержка", url=(await get_settings()).support_url or TG_SUPPORT_URL)
+        kb.adjust(1)
+        await callback.message.answer(
+            text=(
+                "🧾 <b>Итог заказа</b>\n\n"
+                f"Тариф: <b>{t.name}</b>\n"
+                f"Срок: <b>{months_label(months)}</b>\n"
+                f"Устройств: <b>{devices}</b>\n"
+                f"Способ оплаты: <b>{pay_label}</b>\n"
+                f"Чек на: <code>{email}</code>\n\n"
+                f"К оплате: <b>{_rub(amount)} ₽</b>\n\n"
+                "⚠️ <b>Оплата временно недоступна.</b> Попробуйте позже "
+                "или напишите в поддержку."
+            ),
+            reply_markup=kb.as_markup(),
+        )
+        return
 
     # реферальный баланс — покажем, сколько доступно списать
     u = await get_user(callback.from_user.id)
@@ -788,7 +890,8 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
             f"Тариф: <b>{t.name}</b>\n"
             f"Срок: <b>{months_label(months)}</b>\n"
             f"Устройств: <b>{devices}</b>\n"
-            f"Способ оплаты: <b>{pay_label}</b>"
+            f"Способ оплаты: <b>{pay_label}</b>\n"
+            f"Чек на: <code>{email}</code>"
             + (f"\nПромокод: <code>{promo}</code>" if promo else "")
             + bonus_line + "\n\n"
             f"К оплате: <b>{_rub(amount)} ₽</b>\n"
@@ -803,7 +906,7 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
     try:
         from database import create_payment
         result = await create_payment(
-            callback.from_user.id, plan_key, amount, pid or "sbp"
+            callback.from_user.id, plan_key, amount, pid or "sbp", user_email=email
         )
 
         # Резервируем промокод под конкретный заказ. Если не вышло —
@@ -872,6 +975,19 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
             ).adjust(1).as_markup(),
             parse_mode="HTML",
         )
+    except PaymentUnavailable:
+        await callback.message.answer(
+            text=(
+                "⚠️ <b>Оплата временно недоступна.</b>\n\n"
+                "Платёжный сервис сейчас не отвечает. Попробуйте позже "
+                "или напишите в поддержку."
+            ),
+            reply_markup=InlineKeyboardBuilder().button(
+                text="💎 К тарифам", callback_data="menu:subscribe"
+            ).button(
+                text="💬 Поддержка", url=TG_SUPPORT_URL
+            ).adjust(1).as_markup(),
+        )
     except Exception as e:
         await callback.message.answer(
             text=(
@@ -880,7 +996,7 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
                 "Попробуйте ещё раз чуть позже или обратитесь в поддержку."
             ),
             reply_markup=InlineKeyboardBuilder().button(
-                text="🔁 Повторить", callback_data="buy:checkout"
+                text="💎 К тарифам", callback_data="menu:subscribe"
             ).adjust(1).as_markup(),
         )
 
@@ -1056,6 +1172,8 @@ async def info_menu(callback: CallbackQuery):
     elif web and "localhost" not in web:
         kb.button(text="🌐 Личный кабинет на сайте", url=web)
     kb.button(text=f"💬 {TG_SUPPORT_LABEL}", url=s.support_url or TG_SUPPORT_URL)
+    for slug, label in DOC_BUTTONS:
+        kb.button(text=label, callback_data=f"legal:{slug}:0")
     kb.adjust(1)
     trial_line = (
         f"• Пробный период — {s.trial_days} дн. бесплатно, без привязки карты\n"
@@ -1082,7 +1200,7 @@ async def info_menu(callback: CallbackQuery):
             "ℹ️ <b>INFO</b>\n\n"
             f"{get_brand(callback.bot, s)[0]} — {s.bot_tagline}.\n\n"
             "⚡️ <b>Что важно знать:</b>\n"
-            "• Трафик — <b>безлимитный</b> на всех тарифах\n"
+            "• Тарифы — от LITE до ULTRA, трафик до безлимитного\n"
             "• Подписка — от одного месяца, чем дольше срок, тем выгоднее\n"
             f"{trial_line}"
             "• До 10 устройств в одной подписке\n"
@@ -1092,6 +1210,57 @@ async def info_menu(callback: CallbackQuery):
         ),
         reply_markup=kb.as_markup(),
     )
+
+
+# ========= LEGAL =========
+
+def _legal_kb(slug: str, page: int, pages: int):
+    kb = InlineKeyboardBuilder()
+    if pages > 1:
+        if page > 0:
+            kb.button(text="◀️ Назад", callback_data=f"legal:{slug}:{page - 1}")
+        kb.button(text=f"{page + 1} / {pages}", callback_data="legal:noop")
+        if page < pages - 1:
+            kb.button(text="Далее ▶️", callback_data=f"legal:{slug}:{page + 1}")
+    for s, label in DOC_BUTTONS:
+        if s != slug:
+            kb.button(text=label, callback_data=f"legal:{s}:0")
+    kb.button(text="ℹ️ В INFO", callback_data="menu:info")
+    kb.adjust(3, 1, 1, 1)
+    return kb.as_markup()
+
+
+@router.callback_query(F.data == "legal:noop")
+async def legal_noop(callback: CallbackQuery):
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("legal:"))
+async def legal_doc(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    parts = callback.data.split(":")
+    slug = parts[1] if len(parts) > 1 else ""
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+
+    title, pages = get_doc(slug)
+    if not title or not pages:
+        await callback.message.answer("⚠️ Документ не найден.")
+        return
+    page = min(max(0, page), len(pages) - 1)
+
+    header = f"📄 <b>{title}</b>\n\n"
+    try:
+        await callback.message.edit_text(
+            header + pages[page],
+            reply_markup=_legal_kb(slug, page, len(pages)),
+            disable_web_page_preview=True,
+        )
+    except Exception:
+        await callback.message.answer(
+            header + pages[page],
+            reply_markup=_legal_kb(slug, page, len(pages)),
+            disable_web_page_preview=True,
+        )
 
 
 # ========= УСТРОЙСТВА =========

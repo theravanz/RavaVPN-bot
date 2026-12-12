@@ -52,7 +52,7 @@ def _site_url(s: Settings | None = None) -> str:
             return custom if custom.startswith("http") else f"https://{custom}"
     url = settings.web_api_url
     if "localhost" in url:
-        return "https://ravavpn.vercel.app"
+        return "https://ravaconnect.space"
     return url
 
 

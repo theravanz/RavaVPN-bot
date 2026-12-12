@@ -706,7 +706,7 @@ def _ma_card_text(t) -> str:
         f"🛒 <b>Тариф {t.key}</b>\n\n"
         f"💰 Цена: <b>{fmt_money(float(t.monthly_price))} ₽/мес</b>\n"
         f"📊 Базовый трафик: <b>{_traffic_label(t.base_gb)}</b>\n"
-        f"📡 LTE: <b>{_lte_label(t.lte_gb)}</b>\n"
+        f"📡 Выделенный канал: <b>{_lte_label(t.lte_gb)}</b>\n"
         f"💻 Устройств: <b>{t.devices}</b>\n"
         f"🌍 Серверов: <b>{t.servers}</b>"
         + (
@@ -721,7 +721,7 @@ def _ma_card_kb(t):
     kb = InlineKeyboardBuilder()
     kb.button(text=f"💰 Цена: {fmt_money(float(t.monthly_price))} ₽", callback_data=f"cus:ma:edit:{t.key}:price")
     kb.button(text=f"📊 Базовый: {_traffic_label(t.base_gb)}", callback_data=f"cus:ma:edit:{t.key}:base")
-    kb.button(text=f"📡 LTE: {_lte_label(t.lte_gb)}", callback_data=f"cus:ma:edit:{t.key}:lte")
+    kb.button(text=f"📡 Выделенный канал: {_lte_label(t.lte_gb)}", callback_data=f"cus:ma:edit:{t.key}:lte")
     kb.button(text=f"💻 Устройства: {t.devices}", callback_data=f"cus:ma:edit:{t.key}:devices")
     kb.button(text=f"🌍 Серверы: {t.servers}", callback_data=f"cus:ma:edit:{t.key}:servers")
     if t.key == "CUSTOM":
@@ -740,7 +740,7 @@ async def cus_ma(callback: CallbackQuery, state: FSMContext):
     tariffs = await get_miniapp_tariffs()
     lines = []
     for t in tariffs:
-        lte = "" if t.lte_gb is None else f" + {t.lte_gb} ГБ LTE"
+        lte = "" if t.lte_gb is None else f" + {t.lte_gb} ГБ канала"
         lines.append(
             f"{'✅' if t.is_active else '⏸'} <b>{t.key}</b> — {fmt_money(float(t.monthly_price))} ₽/мес · "
             f"{_traffic_label(t.base_gb)}{lte} · {t.devices} устр."
@@ -772,7 +772,7 @@ async def cus_ma_tariff(callback: CallbackQuery):
 MA_FIELDS = {
     "price": ("monthly_price", "цену за месяц в рублях", "price"),
     "base": ("base_gb", "базовый трафик в ГБ (∞ — безлимит)", "base"),
-    "lte": ("lte_gb", "LTE-трафик в ГБ (0 — без LTE)", "lte"),
+    "lte": ("lte_gb", "Выделенный канал в ГБ (0 — без канала)", "lte"),
     "devices": ("devices", "лимит устройств", "int"),
     "servers": ("servers", "количество серверов", "int"),
     "device_price": ("device_price", "доплату за устройство, ₽/мес", "price"),
@@ -833,7 +833,7 @@ async def save_ma_value(message: Message, state: FSMContext):
         elif raw.isdigit():
             value = int(raw)
         else:
-            await message.answer("⚠️ Нужно число ГБ или 0 (без LTE). Попробуй ещё раз:")
+            await message.answer("⚠️ Нужно число ГБ или 0 (без канала). Попробуй ещё раз:")
             return
     elif kind == "int":
         if not raw.isdigit():

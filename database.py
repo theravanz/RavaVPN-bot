@@ -27,10 +27,10 @@ class Settings(Base):
     __tablename__ = "settings"
 
     id: Mapped[int] = mapped_column(primary_key=True, default=1)
-    bot_name: Mapped[str] = mapped_column(String(64), default="RavaVPN")
+    bot_name: Mapped[str] = mapped_column(String(64), default="RAVACONNECT")
     bot_tagline: Mapped[str] = mapped_column(String(256), default="Защитник ваших интернет-прав")
     locations: Mapped[str] = mapped_column(
-        Text, default="⚡ Быстрый | АВТО\n🌍 Остальные | АВТО\n📱 Мобильный | АВТО"
+        Text, default="⚡ Быстрый | АВТО\n🌍 Остальные | АВТО\n📱 Смарт-канал | АВТО"
     )
     main_menu_photo_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     balance: Mapped[float] = mapped_column(Numeric(10, 2), default=0)
@@ -88,6 +88,18 @@ class Plan(Base):
 
 # минимальные цены — константы, админ не может поставить ниже
 MIN_PRICES = {"1m": 250, "3m": 650, "6m": 1150, "12m": 2000}
+
+# Лимит одной транзакции у платёжного партнёра Platega.
+MAX_TRANSACTION_RUB = 10_000.0
+
+
+class PaymentUnavailable(RuntimeError):
+    """Платёжный провайдер не подключён или временно недоступен."""
+
+
+def platega_configured() -> bool:
+    """Подключены ли ключи Platega (без них оплата невозможна)."""
+    return bool(settings.PLATEGA_MERCHANT_ID and settings.PLATEGA_SECRET_KEY)
 
 DEFAULT_PLANS = [
     ("1d",  "1 день",    1,   49.0,   0, False),  # приз рулетки, не продаётся
@@ -848,17 +860,36 @@ async def create_payment(
     plan_key: str,
     amount: float,
     payment_method: str = "sbp",
+    user_email: str | None = None,
 ) -> dict:
     """
     Создаёт платёж в Platega и сохраняет запись в БД бота.
 
     Использует актуальную ручку Platega `POST /transaction/process`.
     Возвращает: {'payment_url': str, 'payment_id': str, 'order_id': str}
+
+    Если Platega не настроена, выбрасывает PaymentUnavailable — вызывающий
+    код должен показать пользователю «Оплата временно недоступна».
     """
     import json
     from uuid import uuid4
 
     import aiohttp
+
+    amount = float(amount)
+    if amount <= 0:
+        raise ValueError("Некорректная сумма платежа")
+    if amount > MAX_TRANSACTION_RUB:
+        raise ValueError(
+            f"Сумма одной транзакции не может превышать {MAX_TRANSACTION_RUB:.0f} ₽"
+        )
+
+    user_email = (user_email or "").strip()
+    if not user_email:
+        raise ValueError("Не указан email для чека")
+
+    if not settings.PLATEGA_MERCHANT_ID or not settings.PLATEGA_SECRET_KEY:
+        raise PaymentUnavailable("Платёжный провайдер не подключён")
 
     order_id = str(uuid4())
     method_id = {"sbp": 2, "card": 11, "crypto": 13}.get(payment_method, 2)
@@ -880,40 +911,13 @@ async def create_payment(
         user = await session.get(User, tg_id)
         username = user.username if user else None
 
-    use_sandbox = settings.PLATEGA_USE_SANDBOX or (
-        not settings.PLATEGA_MERCHANT_ID or not settings.PLATEGA_SECRET_KEY
-    )
+    use_sandbox = settings.PLATEGA_USE_SANDBOX
     api_url = settings.PLATEGA_SANDBOX_URL if use_sandbox else settings.PLATEGA_API_URL
     # Старые .env могли хранить устаревший /api/v1/transactions — приводим к новой ручке.
     if "/api/v1/" in api_url:
         api_url = "https://app.platega.io/transaction/process"
     elif not api_url.rstrip("/").endswith("/transaction/process"):
         api_url = api_url.rstrip("/") + "/transaction/process"
-
-    # Dev mode: если нет ключей — создаём мок-платёж для тестирования
-    if not settings.PLATEGA_MERCHANT_ID or not settings.PLATEGA_SECRET_KEY:
-        mock_payment_id = f"mock_{order_id[:8]}"
-        mock_base = settings.web_app_url or "https://app.platega.io"
-        if not mock_base.startswith("http"):
-            mock_base = f"https://{mock_base}"
-        mock_url = f"{mock_base.rstrip('/')}/pay/mock/{order_id}"
-
-        async with SessionMaker() as session:
-            await session.execute(
-                update(Payment)
-                .where(Payment.order_id == order_id)
-                .values(platega_id=mock_payment_id, status="created", payment_url=mock_url)
-            )
-            await session.commit()
-
-        await _notify_web_payment_created(
-            order_id, mock_payment_id, amount, plan_key, tg_id
-        )
-        return {
-            "payment_url": mock_url,
-            "payment_id": mock_payment_id,
-            "order_id": order_id,
-        }
 
     # В автономном режиме ни сайта, ни мини-приложения нет: после оплаты
     # возвращаем пользователя в Telegram-бота.
@@ -922,7 +926,7 @@ async def create_payment(
         success_path = ""
         failed_path = ""
     else:
-        app_url = settings.web_app_url or "https://rava.vpn"
+        app_url = settings.web_app_url or "https://ravaconnect.space"
         success_path = "/dashboard?payment=success"
         failed_path = "/plans?payment=failed"
     if not app_url.startswith("http"):
@@ -934,13 +938,13 @@ async def create_payment(
             "amount": amount,
             "currency": "RUB",
         },
-        "description": f"Подписка RavaVPN · {plan_key}",
+        "description": f"Подписка RAVACONNECT · {plan_key}",
         "return": f"{app_url.rstrip('/')}{success_path}",
         "failedUrl": f"{app_url.rstrip('/')}{failed_path}",
         "payload": order_id,
         "orderId": order_id,
         "metadata": {
-            "user_email": f"{tg_id}@telegram.org",
+            "user_email": user_email,
             "userId": str(tg_id),
             **({"userName": f"@{username}"} if username else {}),
         },
