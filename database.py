@@ -48,6 +48,7 @@ class Settings(Base):
     # тумблеры фич
     roulette_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     gifts_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    own_vpn_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     marketing_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
 
     # доп. устройство
@@ -338,6 +339,7 @@ def _add_missing_columns(sync_conn):
         "trial_days": "INTEGER NOT NULL DEFAULT 3",
         "roulette_enabled": "Boolean NOT NULL DEFAULT True",
         "gifts_enabled": "Boolean NOT NULL DEFAULT False",
+        "own_vpn_enabled": "Boolean NOT NULL DEFAULT True",
         "marketing_enabled": "Boolean NOT NULL DEFAULT False",
         "device_price_month": "Numeric(10,2) NOT NULL DEFAULT 25",
         "device_price_day": "Numeric(10,2) NOT NULL DEFAULT 1",

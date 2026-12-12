@@ -38,7 +38,8 @@ def main_menu_keyboard(s: Settings):
         kb.button(text="🎲 Рулетка", callback_data="menu:roulette")
     kb.button(text="🎁 Промокод", callback_data="menu:promo")
     kb.button(text="ℹ️ INFO", callback_data="menu:info")
-    kb.button(text="🚀 Хочу свой VPN", callback_data="menu:own_vpn")
+    if getattr(s, "own_vpn_enabled", True):
+        kb.button(text="🚀 Хочу свой VPN", callback_data="menu:own_vpn")
     kb.button(text="🌐 Change language (EN)", callback_data="menu:lang")
     kb.adjust(1, 1, 2, 2, 1, 1)
     return kb.as_markup()
@@ -125,6 +126,10 @@ def custom_menu_kb(s: Settings):
     kb.button(
         text=f"🎁 Подарки клиентам: {'✅ вкл' if s.gifts_enabled else '❌ выкл'}",
         callback_data="cus:tgl:gifts_enabled",
+    )
+    kb.button(
+        text=f"🚀 Хочу свой VPN: {'✅ вкл' if getattr(s, 'own_vpn_enabled', True) else '❌ выкл'}",
+        callback_data="cus:tgl:own_vpn_enabled",
     )
     kb.button(text="➡️ Назад", callback_data="adm:main")
     kb.adjust(1)
