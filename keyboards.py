@@ -47,14 +47,13 @@ def main_menu_keyboard(s: Settings):
 
 def _site_url(s: Settings | None = None) -> str:
     from config import settings
+    # Адрес берётся из БД (site_url) или из env (SITE_URL / WEB_API_URL).
     if s is not None:
         custom = (getattr(s, "site_url", "") or "").strip()
         if custom:
             return custom if custom.startswith("http") else f"https://{custom}"
-    url = settings.web_api_url
-    if "localhost" in url:
-        return "https://ravaconnect.space"
-    return url
+    url = (settings.site_url or settings.web_api_url).strip()
+    return url.rstrip("/")
 
 
 # ========= АДМИНКА =========

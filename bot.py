@@ -26,11 +26,15 @@ load_dotenv()   # ← подхватит .env, если он есть; на Rend
 
 # ========= ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ =========
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL")  # Render подставляет сам: https://xxx.onrender.com
 PORT = int(os.getenv("PORT", 8080))                     # Render тоже подставляет сам
 
 WEBHOOK_PATH = "/webhook"
-WEBHOOK_URL = f"{RENDER_EXTERNAL_URL}{WEBHOOK_PATH}" if RENDER_EXTERNAL_URL else None
+# Публичный URL бота для Telegram webhook: BOT_WEBHOOK_URL или RENDER_EXTERNAL_URL.
+_external_url = (settings.BOT_WEBHOOK_URL or settings.RENDER_EXTERNAL_URL).strip().rstrip("/")
+if settings.BOT_WEBHOOK_URL and settings.BOT_WEBHOOK_URL.rstrip("/").endswith(WEBHOOK_PATH):
+    WEBHOOK_URL = settings.BOT_WEBHOOK_URL.strip()
+else:
+    WEBHOOK_URL = f"{_external_url}{WEBHOOK_PATH}" if _external_url else None
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")            # опционально: openssl rand -hex 32
 
 if not BOT_TOKEN:

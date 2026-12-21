@@ -1168,10 +1168,11 @@ async def info_menu(callback: CallbackQuery):
     kb = InlineKeyboardBuilder()
     show_site = site_visible(s)
     app = miniapp_url(s)
-    web = settings.web_api_url if show_site and settings.web_api_url.startswith("http") else None
+    site_link = (settings.site_url or settings.web_api_url).strip()
+    web = site_link if show_site and site_link.startswith("http") else None
     if app:
         kb.button(text="🚀 Открыть приложение", web_app=WebAppInfo(url=app))
-    elif web and "localhost" not in web:
+    elif web:
         kb.button(text="🌐 Личный кабинет на сайте", url=web)
     kb.button(text=f"💬 {TG_SUPPORT_LABEL}", url=s.support_url or TG_SUPPORT_URL)
     for slug, label in DOC_BUTTONS:

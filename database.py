@@ -51,6 +51,10 @@ class Settings(Base):
     own_vpn_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     marketing_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
 
+    # платёжные шлюзы (переключаются в админке; активен, если флаг и ключи в env)
+    platega_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    rollypay_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+
     # доп. устройство
     device_price_month: Mapped[float] = mapped_column(Numeric(10, 2), default=25)  # при покупке/продлении
     device_price_day: Mapped[float] = mapped_column(Numeric(10, 2), default=1)     # добавление к активной
@@ -278,7 +282,11 @@ class Payment(Base):
     amount: Mapped[float] = mapped_column(Numeric(10, 2))
     kind: Mapped[str] = mapped_column(String(16))  # "subscription" | "topup"
     order_id: Mapped[str] = mapped_column(String(36), nullable=True)
+    provider: Mapped[str] = mapped_column(
+        String(16), default="platega", server_default="platega", index=True
+    )  # platega | rollypay
     platega_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    rollypay_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     payment_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="pending")  # pending | paid | failed
     meta: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON: plan_key, etc.
@@ -348,6 +356,8 @@ def _add_missing_columns(sync_conn):
         "gifts_enabled": "Boolean NOT NULL DEFAULT False",
         "own_vpn_enabled": "Boolean NOT NULL DEFAULT True",
         "marketing_enabled": "Boolean NOT NULL DEFAULT False",
+        "platega_enabled": "Boolean NOT NULL DEFAULT True",
+        "rollypay_enabled": "Boolean NOT NULL DEFAULT False",
         "device_price_month": "Numeric(10,2) NOT NULL DEFAULT 25",
         "device_price_day": "Numeric(10,2) NOT NULL DEFAULT 1",
         "bot_mode": "VARCHAR(16) NOT NULL DEFAULT 'hybrid'",
@@ -367,7 +377,9 @@ def _add_missing_columns(sync_conn):
     pcols = {c["name"] for c in insp.get_columns("payments")}
     payments_new = {
         "order_id": "VARCHAR(36) NULL",
+        "provider": "VARCHAR(16) NOT NULL DEFAULT 'platega'",
         "platega_id": "VARCHAR(36) NULL",
+        "rollypay_id": "VARCHAR(64) NULL",
         "payment_url": "TEXT NULL",
         "status": "VARCHAR(16) NOT NULL DEFAULT 'pending'",
         "meta": "TEXT NULL",
@@ -375,6 +387,12 @@ def _add_missing_columns(sync_conn):
     for name, ddl in payments_new.items():
         if name not in pcols:
             sync_conn.execute(text(f"ALTER TABLE payments ADD COLUMN {name} {ddl}"))
+    sync_conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_payments_provider ON payments(provider)"
+    ))
+    sync_conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_payments_rollypay_id ON payments(rollypay_id)"
+    ))
 
     # === subscriptions table ===
     scols = {c["name"] for c in insp.get_columns("subscriptions")}
@@ -932,8 +950,11 @@ async def create_payment(
         amount=amount,
         kind="subscription",
         order_id=order_id,
+        provider="platega",
         status="pending",
-        meta=json.dumps({"plan_key": plan_key, "payment_method": payment_method}),
+        meta=json.dumps(
+            {"plan_key": plan_key, "payment_method": payment_method, "provider": "platega"}
+        ),
     )
 
     async with SessionMaker() as session:
@@ -945,10 +966,14 @@ async def create_payment(
         username = user.username if user else None
 
     use_sandbox = settings.PLATEGA_USE_SANDBOX
-    api_url = settings.PLATEGA_SANDBOX_URL if use_sandbox else settings.PLATEGA_API_URL
+    api_url = (settings.PLATEGA_SANDBOX_URL if use_sandbox else settings.PLATEGA_API_URL).strip()
+    if not api_url:
+        raise PaymentUnavailable("PLATEGA_API_URL не задан")
     # Старые .env могли хранить устаревший /api/v1/transactions — приводим к новой ручке.
     if "/api/v1/" in api_url:
-        api_url = "https://app.platega.io/transaction/process"
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(api_url)
+        api_url = urlunsplit((parts.scheme, parts.netloc, "/transaction/process", "", ""))
     elif not api_url.rstrip("/").endswith("/transaction/process"):
         api_url = api_url.rstrip("/") + "/transaction/process"
 
@@ -959,7 +984,7 @@ async def create_payment(
         success_path = ""
         failed_path = ""
     else:
-        app_url = settings.web_app_url or "https://ravaconnect.space"
+        app_url = settings.web_app_url or settings.site_url
         success_path = "/dashboard?payment=success"
         failed_path = "/plans?payment=failed"
     if not app_url.startswith("http"):
