@@ -27,3 +27,4 @@ __all__ = [
     "max_transaction_rub",
     "provider_methods",
 ]
+from .base import PaymentProviderError

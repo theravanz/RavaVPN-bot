@@ -17,11 +17,12 @@ class Settings(BaseSettings):
     # Адрес API сайта, куда бот отправляет внутренние вебхуки.
     web_api_url: str
     # Публичный URL сайта (замена зашитого https://ravaconnect.space).
-    site_url: str
+    # Пусто — используется web_app_url или web_api_url.
+    site_url: str = ""
     # Публичный HTTPS URL для кнопок в Telegram, return URL после оплаты.
     web_app_url: str = ""
-    # Публичный URL Telegram Mini App (SvelteKit).
-    miniapp_url: str
+    # Публичный URL Telegram Mini App (SvelteKit). Пусто — кнопка не показывается.
+    miniapp_url: str = ""
     telegram_auth_secret: str = ""
     bot_username: str = "RAVACONNECT_bot"  # для реферальных deep-link'ов
 
