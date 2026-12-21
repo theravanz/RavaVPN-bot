@@ -62,6 +62,7 @@ def admin_main_kb():
     kb.button(text="📊 Статистика", callback_data="adm:stats")
     kb.button(text="🧭 Режим работы бота", callback_data="adm:mode")
     kb.button(text="⚙️ Кастомизация (конфиг)", callback_data="adm:custom")
+    kb.button(text="💳 Платёжные системы", callback_data="adm:payments")
     kb.button(text="👥 Работа с пользователями и подписками", callback_data="adm:users")
     kb.button(text="🏦 Вывод средств", callback_data="adm:withdraw")
     kb.button(text="💰 Пополнить баланс", callback_data="adm:topup")
@@ -70,6 +71,23 @@ def admin_main_kb():
     kb.button(text="📈 UTM Метки", callback_data="adm:utm")
     kb.button(text="🌐 Веб-панель сайта", callback_data="adm:webpanel")
     kb.button(text="➡️ В меню бота", callback_data="adm:exit")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def payments_admin_kb(s: Settings, configured: dict[str, bool]):
+    """Экран платёжных систем: по кнопке на шлюз + статус ключей из env."""
+    kb = InlineKeyboardBuilder()
+    for pid, title in (("platega", "Platega"), ("rollypay", "Rollypay")):
+        default = pid == "platega"
+        enabled = bool(getattr(s, f"{pid}_enabled", default))
+        flag = "✅" if enabled else "❌"
+        env_mark = "" if configured.get(pid) else " ⚠️ нет ключей"
+        kb.button(
+            text=f"{flag} {title}{env_mark}",
+            callback_data=f"adm:pay:toggle:{pid}",
+        )
+    kb.button(text="⬅️ Назад", callback_data="adm:main")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -113,6 +131,7 @@ def custom_menu_kb(s: Settings):
     kb.button(text="👨‍💻 Изменить техподдержку", callback_data="cus:support")
     logs_label = f"ID {s.logs_channel}" if s.logs_channel else "ЛС владельцу"
     kb.button(text=f"🔔 Логи: {logs_label}", callback_data="cus:logs")
+    kb.button(text="💳 Платёжные системы", callback_data="adm:payments")
     kb.button(text="🕓 Часовой пояс", callback_data="cus:tz")
     kb.button(
         text=f"🖼 Картинка главного меню: {'✅ есть' if s.main_menu_photo_id else '❌ нет'}",

@@ -15,9 +15,10 @@ from database import (
     PaymentUnavailable,
     attach_referral, ensure_referral_code, find_user_by_ref_code,
     get_miniapp_tariff, get_miniapp_tariffs,
-    get_plan, get_settings, get_user, platega_configured, reserve_promo,
+    get_plan, get_settings, get_user, reserve_promo,
     set_promo_redemption, upsert_user, validate_promo,
 )
+from payments.service import active_providers, provider_methods
 from keyboards import main_menu_keyboard
 from legal_docs import DOC_BUTTONS, get_doc
 from pricing import (
@@ -106,11 +107,37 @@ async def _assistant_guard(callback: CallbackQuery) -> bool:
 TG_SUPPORT_URL = "https://t.me/ravaconnecthelp"
 TG_SUPPORT_LABEL = "Написать в поддержку"
 
-PAYMENT_METHODS = [
-    ("sbp", "PLATEGA - СБП"),
-    ("card", "PLATEGA - карта"),
-    ("crypto", "PLATEGA - крипта"),
-]
+METHOD_LABELS = {
+    "sbp": "СБП",
+    "card": "Карта",
+    "crypto": "Крипта",
+    "intl_card": "Карта (Intl)",
+}
+
+
+def _method_label(method: str) -> str:
+    return METHOD_LABELS.get(method, method)
+
+
+def _payment_kb(active: list[str], gateway: str | None, method: str | None):
+    """Клавиатура шага оплаты: выбор шлюза (если их два) и способа."""
+    kb = InlineKeyboardBuilder()
+    if len(active) > 1:
+        for gid in active:
+            title = gid.capitalize()
+            kb.button(
+                text=("✅ " if gid == gateway else "") + f"🏦 {title}",
+                callback_data=f"buy:gw:{gid}",
+            )
+    if gateway:
+        for m in provider_methods(gateway):
+            kb.button(
+                text=("✅ " if m == method else "") + _method_label(m),
+                callback_data=f"buy:pay:{m}",
+            )
+        kb.button(text="✅ Оплатить", callback_data="buy:checkout")
+    kb.adjust(1)
+    return kb.as_markup()
 
 SECTION_NAMES = {
     "subscribe": "Подписка",
@@ -720,6 +747,24 @@ async def _show_payment_step(msg_for: Message, state: FSMContext):
     promo = data.get("promo")
     email = data.get("email") or ""
 
+    s = await get_settings()
+    active = active_providers(s)
+    if not active:
+        await state.clear()
+        kb = InlineKeyboardBuilder()
+        kb.button(text="💎 К тарифам", callback_data="menu:subscribe")
+        kb.button(text="💬 Поддержка", url=s.support_url or TG_SUPPORT_URL)
+        kb.adjust(1)
+        await msg_for.answer(
+            text=(
+                "⚠️ <b>Оплата временно недоступна.</b>\n\n"
+                "Платёжный сервис сейчас не отвечает. Попробуйте позже "
+                "или напишите в поддержку."
+            ),
+            reply_markup=kb.as_markup(),
+        )
+        return
+
     promo_obj = None
     if promo:
         promo_obj, _ = await validate_promo(
@@ -727,13 +772,15 @@ async def _show_payment_step(msg_for: Message, state: FSMContext):
         )
     amount, pricing = _order_amount(data, t, promo_obj)
 
+    gateway = data.get("gateway")
+    if gateway not in active:
+        gateway = active[0] if len(active) == 1 else None
+    method = data.get("payment")
+    if gateway and method not in provider_methods(gateway):
+        method = None
+
     await state.set_state(BuyFSM.payment)
-    await state.update_data(payment=None)
-    kb = InlineKeyboardBuilder()
-    for pid, label in PAYMENT_METHODS:
-        kb.button(text=label, callback_data=f"buy:pay:{pid}")
-    kb.button(text="✅ Оплатить", callback_data="buy:checkout")
-    kb.adjust(1)
+    await state.update_data(gateway=gateway, payment=method)
 
     promo_line = f"\n🎟 Промокод: <code>{promo}</code>" if promo else ""
     email_line = f"\n📧 Чек на: <code>{email}</code>" if email else ""
@@ -742,42 +789,74 @@ async def _show_payment_step(msg_for: Message, state: FSMContext):
         if pricing["benefit"]
         else ""
     )
-    unavailable_line = (
-        "\n\n⚠️ <i>Оплата временно недоступна — попробуйте позже или напишите в поддержку.</i>"
-        if not platega_configured()
-        else ""
+    prompt = (
+        "Выберите способ и нажмите «Оплатить»."
+        if gateway
+        else "Выберите платёжную систему."
     )
     sent = await msg_for.answer(
         text=(
             "💳 <b>Способ оплаты</b>\n\n"
             f"Тариф «{t.name if t else '—'}» · {months_label(months)} · {devices} устр.\n"
-            f"К оплате: <b>{_rub(amount)} ₽</b>{benefit_line}{promo_line}{email_line}"
-            f"{unavailable_line}\n\n"
-            "Выберите способ и нажмите «Оплатить»."
+            f"К оплате: <b>{_rub(amount)} ₽</b>{benefit_line}{promo_line}{email_line}\n\n"
+            f"{prompt}"
         ),
-        reply_markup=kb.as_markup(),
+        reply_markup=_payment_kb(active, gateway, method),
     )
     await state.update_data(payment_msg=sent.message_id)
+
+
+@router.callback_query(F.data.startswith("buy:gw:"))
+async def buy_gateway_pick(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    gid = callback.data.split(":")[2]
+    active = active_providers(await get_settings())
+    if gid not in active:
+        await callback.answer("Платёжная система недоступна", show_alert=True)
+        return
+    data = await state.get_data()
+    method = data.get("payment")
+    if method not in provider_methods(gid):
+        method = None
+    await state.update_data(gateway=gid, payment=method)
+    msg_id = data.get("payment_msg")
+    if msg_id:
+        try:
+            await callback.bot.edit_message_reply_markup(
+                callback.message.chat.id,
+                msg_id,
+                reply_markup=_payment_kb(active, gid, method),
+            )
+        except Exception:
+            pass
 
 
 @router.callback_query(F.data.startswith("buy:pay:"))
 async def buy_payment_pick(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     pid = callback.data.split(":")[2]
+    active = active_providers(await get_settings())
     data = await state.get_data()
-    await state.update_data(payment=pid)
+    gateway = data.get("gateway")
+    if not gateway:
+        if len(active) == 1:
+            gateway = active[0]
+        else:
+            await callback.answer("Сначала выберите платёжную систему", show_alert=True)
+            return
+    if gateway not in active or pid not in provider_methods(gateway):
+        await callback.answer("Способ оплаты недоступен", show_alert=True)
+        return
+    await state.update_data(gateway=gateway, payment=pid)
 
     # отмечаем выбор прямо в сообщении шага оплаты, ничего лишнего не шлём
     msg_id = data.get("payment_msg")
-    kb = InlineKeyboardBuilder()
-    for p, lbl in PAYMENT_METHODS:
-        kb.button(text=("✅ " if p == pid else "") + lbl, callback_data=f"buy:pay:{p}")
-    kb.button(text="✅ Оплатить", callback_data="buy:checkout")
-    kb.adjust(1)
     if msg_id:
         try:
             await callback.bot.edit_message_reply_markup(
-                callback.message.chat.id, msg_id, reply_markup=kb.as_markup()
+                callback.message.chat.id,
+                msg_id,
+                reply_markup=_payment_kb(active, gateway, pid),
             )
         except Exception:
             pass
@@ -800,8 +879,23 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
     promo = data.get("promo")
     pid = data.get("payment")
     is_gift = bool(data.get("gift", False))
-    pay_label = dict(PAYMENT_METHODS).get(pid, "не выбран")
     plan_key = months_key(months)
+
+    s = await get_settings()
+    active = active_providers(s)
+    gateway = data.get("gateway")
+    if gateway not in active:
+        gateway = active[0] if len(active) == 1 else None
+    if not gateway:
+        if not active:
+            await callback.answer("Оплата временно недоступна", show_alert=True)
+        else:
+            await callback.answer("Сначала выберите платёжную систему", show_alert=True)
+        return
+    methods = provider_methods(gateway)
+    if pid not in methods:
+        pid = methods[0] if methods else "sbp"
+    pay_label = f"{_method_label(pid)} · {gateway.capitalize()}"
 
     promo_obj = None
     if promo:
@@ -835,28 +929,6 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
                 f"Итог: <b>{_rub(amount)} ₽</b>, а одна транзакция не может быть "
                 f"больше <b>{MAX_TRANSACTION_RUB:,.0f} ₽</b>.\n\n"
                 "Уменьшите срок подписки или параметры тарифа и оформите заказ заново."
-            ),
-            reply_markup=kb.as_markup(),
-        )
-        return
-
-    # платёжный провайдер не подключён — показываем итог и временную заглушку
-    if not platega_configured():
-        kb = InlineKeyboardBuilder()
-        kb.button(text="🔁 Повторить", callback_data="buy:checkout")
-        kb.button(text="💬 Поддержка", url=(await get_settings()).support_url or TG_SUPPORT_URL)
-        kb.adjust(1)
-        await callback.message.answer(
-            text=(
-                "🧾 <b>Итог заказа</b>\n\n"
-                f"Тариф: <b>{t.name}</b>\n"
-                f"Срок: <b>{months_label(months)}</b>\n"
-                f"Устройств: <b>{devices}</b>\n"
-                f"Способ оплаты: <b>{pay_label}</b>\n"
-                f"Чек на: <code>{email}</code>\n\n"
-                f"К оплате: <b>{_rub(amount)} ₽</b>\n\n"
-                "⚠️ <b>Оплата временно недоступна.</b> Попробуйте позже "
-                "или напишите в поддержку."
             ),
             reply_markup=kb.as_markup(),
         )
@@ -897,7 +969,7 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
             + (f"\nПромокод: <code>{promo}</code>" if promo else "")
             + bonus_line + "\n\n"
             f"К оплате: <b>{_rub(amount)} ₽</b>\n"
-            "🔄 Создаём платёж в Platega..."
+            "🔄 Создаём платёж..."
         ),
         reply_markup=InlineKeyboardBuilder().button(
             text="⏳ Подождите",
@@ -908,7 +980,12 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
     try:
         from database import create_payment
         result = await create_payment(
-            callback.from_user.id, plan_key, amount, pid or "sbp", user_email=email
+            callback.from_user.id,
+            plan_key,
+            amount,
+            pid or "sbp",
+            user_email=email,
+            provider=gateway,
         )
 
         # Резервируем промокод под конкретный заказ. Если не вышло —
@@ -949,6 +1026,7 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
             "is_gift": is_gift,
             "buyer_id": callback.from_user.id,
             "payment_method": pid or "sbp",
+            "provider": result.get("provider", gateway),
             "source": "bot",
         }
         if promo_obj:
@@ -965,7 +1043,7 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
 
         await callback.message.answer(
             text=(
-                "✅ <b>Счёт Platega создан</b>\n\n"
+                "✅ <b>Счёт на оплату создан</b>\n\n"
                 f"💰 Сумма: {amount:.2f}₽\n"
                 f"🆔 ID платежа: {result['payment_id']}\n\n"
                 "После оплаты нажмите «Проверить оплату».\n"
@@ -973,7 +1051,9 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
             ),
             reply_markup=InlineKeyboardBuilder().button(
                 text="🔍 Проверить оплату",
-                callback_data=f"buy:verify:{result['payment_id']}",
+                callback_data=(
+                    f"buy:verify:{result.get('provider', gateway)}:{result['payment_id']}"
+                ),
             ).adjust(1).as_markup(),
             parse_mode="HTML",
         )
@@ -1008,7 +1088,7 @@ async def buy_checking(callback: CallbackQuery, state: FSMContext):
     """Показываем сообщение ожидания создания платежа"""
     await callback.answer()
     await callback.message.answer(
-        text="⏳ Идёт создание платежа в Platega...",
+        text="⏳ Создаём платёж...",
         reply_markup=InlineKeyboardBuilder().button(
             text="⏳ Подождите",
             callback_data="buy:checking"
@@ -1018,29 +1098,38 @@ async def buy_checking(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("buy:verify:"))
 async def buy_verify(callback: CallbackQuery, state: FSMContext):
-    """Проверяем статус платежа в Platega"""
+    """Проверяем статус платежа у выбранного провайдера."""
     await callback.answer()
-    payment_id = callback.data.split(":")[2]
+    parts = callback.data.split(":")
+    if len(parts) >= 4:
+        provider_id, payment_id = parts[2], parts[3]
+    else:
+        provider_id, payment_id = None, parts[2]
 
     # Проверяем статус платежа в БД бота
     from database import SessionMaker, Payment, Subscription
     from sqlalchemy import or_, select, update
     from datetime import datetime, timedelta
 
+    conditions = []
+    if provider_id in (None, "platega"):
+        conditions.append(Payment.platega_id == payment_id)
+    if provider_id in (None, "rollypay"):
+        conditions.append(Payment.rollypay_id == payment_id)
+
     async with SessionMaker() as session:
         result = await session.execute(
-            select(Payment).where(
-                or_(
-                    Payment.platega_id == payment_id,
-                    Payment.rollypay_id == payment_id,
-                )
-            )
+            select(Payment).where(or_(*conditions))
         )
         payment = result.scalar_one_or_none()
 
     if not payment:
         await callback.message.answer("❌ Платёж не найден")
         return
+
+    verify_cb = (
+        f"buy:verify:{getattr(payment, 'provider', None) or provider_id or 'platega'}:{payment_id}"
+    )
 
     if payment.status == "created":
         # Автоподтверждение без вебхука — только в тестовом режиме.
@@ -1057,7 +1146,7 @@ async def buy_verify(callback: CallbackQuery, state: FSMContext):
                 ),
                 reply_markup=InlineKeyboardBuilder().button(
                     text="🔍 Проверить",
-                    callback_data=f"buy:verify:{payment_id}",
+                    callback_data=verify_cb,
                 ).adjust(1).as_markup(),
             )
             return
@@ -1153,7 +1242,7 @@ async def buy_verify(callback: CallbackQuery, state: FSMContext):
             text="⏳ Платёж ещё не подтверждён. Подождите пару секунд и попробуйте снова.",
             reply_markup=InlineKeyboardBuilder().button(
                 text="🔍 Проверить",
-                callback_data=f"buy:verify:{payment_id}"
+                callback_data=verify_cb
             ).adjust(1).as_markup(),
         )
     else:

@@ -96,9 +96,10 @@ FRAGMENTS: dict[str, str] = {
     "ТБ": "TB",
     "1 ТБ": "1 TB",
     " из ": " of ",
-    "PLATEGA - СБП": "PLATEGA - SBP",
-    "PLATEGA - карта": "PLATEGA - card",
-    "PLATEGA - крипта": "PLATEGA - crypto",
+    "Карта (Intl)": "Card (Intl)",
+    "СБП": "SBP",
+    "Карта": "Card",
+    "Крипта": "Crypto",
     "не выбран": "not selected",
     "Хочу свой VPN": "I want my own VPN",
     "Реферальная программа": "Referral program",
@@ -171,8 +172,13 @@ FRAGMENTS: dict[str, str] = {
     "Способ оплаты: <b>": "Payment method: <b>",
     "Чек на: <code>": "Receipt to: <code>",
     "Промокод: <code>": "Promo code: <code>",
-    "🔄 Создаём платёж в Platega...": "🔄 Creating a Platega payment...",
-    "✅ <b>Счёт Platega создан</b>": "✅ <b>Platega invoice created</b>",
+    "🔄 Создаём платёж...": "🔄 Creating a payment...",
+    "⏳ Создаём платёж...": "⏳ Creating a payment...",
+    "✅ <b>Счёт на оплату создан</b>": "✅ <b>Payment invoice created</b>",
+    "Выберите платёжную систему.": "Choose a payment system.",
+    "Сначала выберите платёжную систему": "Choose a payment system first",
+    "Платёжная система недоступна": "Payment system is unavailable",
+    "Способ оплаты недоступен": "Payment method is unavailable",
     "💰 Сумма: ": "💰 Amount: ",
     "🆔 ID платежа: ": "🆔 Payment ID: ",
     "После оплаты нажмите «Проверить оплату».": "After payment, tap “Check payment”.",
@@ -199,7 +205,6 @@ FRAGMENTS: dict[str, str] = {
     "Уменьшите срок подписки или параметры тарифа и оформите заказ заново.": (
         "Reduce the term or plan options and place the order again."
     ),
-    "⏳ Идёт создание платежа в Platega...": "⏳ Creating a Platega payment...",
     "❌ Платёж не найден": "❌ Payment not found",
     "⏳ Платёж ещё не подтверждён. Подождите пару секунд и попробуйте снова.": (
         "⏳ The payment is not confirmed yet. Wait a few seconds and try again."

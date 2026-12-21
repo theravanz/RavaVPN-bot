@@ -15,14 +15,16 @@ from database import (
     _utcnow, delete_promo, fmt_money, get_admin_summary, get_miniapp_tariff,
     get_miniapp_tariffs, get_plan, get_plans, get_promo, get_settings, get_stats,
     is_autonomous,
-    list_promos, normalize_promo, promo_plan_label, save_promo,
-    set_promo_plan_filter, toggle_promo, update_miniapp_tariff,
+    list_promos, normalize_promo, platega_configured, promo_plan_label,
+    rollypay_configured, save_promo, set_promo_plan_filter, toggle_promo,
+    update_miniapp_tariff,
 )
 from filters import IsAdmin
 from keyboards import (
     admin_main_kb, back_kb, confirm_kb, custom_menu_kb, emoji_kb, logs_kb,
-    main_menu_keyboard, marketing_kb, plan_kb, prices_menu_kb, site_mode_kb,
-    trial_kb, tz_kb, user_card_kb, users_menu_kb,
+    main_menu_keyboard, marketing_kb, payments_admin_kb, plan_kb,
+    prices_menu_kb, site_mode_kb, trial_kb, tz_kb, user_card_kb,
+    users_menu_kb,
 )
 
 router = Router()
@@ -233,6 +235,86 @@ async def admin_stats(callback: CallbackQuery):
     )
 
 
+# ========= ПЛАТЁЖНЫЕ СИСТЕМЫ =========
+PAYMENT_PROVIDER_TITLES = {"platega": "Platega", "rollypay": "Rollypay"}
+
+
+def _payment_env_status() -> dict[str, bool]:
+    return {
+        "platega": bool(platega_configured()),
+        "rollypay": bool(rollypay_configured()),
+    }
+
+
+async def _render_payments(msg: Message):
+    s = await get_settings()
+    configured = _payment_env_status()
+    lines = []
+    for pid, title in PAYMENT_PROVIDER_TITLES.items():
+        default = pid == "platega"
+        flag = bool(getattr(s, f"{pid}_enabled", default))
+        keys = "✅ ключи заданы" if configured.get(pid) else "⚠️ ключи не заданы в .env"
+        active = flag and configured.get(pid)
+        lines.append(
+            f"{'✅' if flag else '❌'} <b>{title}</b> — флаг: "
+            f"{'вкл' if flag else 'выкл'} · {keys} · "
+            f"{'🟢 активен' if active else '⚪ не работает'}"
+        )
+    await _render(
+        msg,
+        "💳 <b>Платёжные системы</b>\n\n"
+        + "\n".join(lines)
+        + "\n\nШлюз работает, только если флаг включён и ключи заданы в .env.\n"
+        "Нажмите на шлюз, чтобы переключить флаг.\n"
+        "Оба шлюза одновременно выключить нельзя.",
+        payments_admin_kb(s, configured),
+    )
+
+
+@router.callback_query(F.data == "adm:payments")
+async def admin_payments(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    await _render_payments(callback.message)
+
+
+@router.callback_query(F.data.startswith("adm:pay:toggle:"))
+async def admin_payments_toggle(callback: CallbackQuery):
+    provider = callback.data.rsplit(":", 1)[-1]
+    if provider not in PAYMENT_PROVIDER_TITLES:
+        await callback.answer("Неизвестный шлюз", show_alert=True)
+        return
+
+    other = "rollypay" if provider == "platega" else "platega"
+    configured = _payment_env_status()
+    title = PAYMENT_PROVIDER_TITLES[provider]
+
+    async with SessionMaker() as session:
+        s = await session.get(Settings, 1)
+        if not s:
+            await callback.answer("Настройки не найдены", show_alert=True)
+            return
+        current = bool(getattr(s, f"{provider}_enabled", provider == "platega"))
+        new_value = not current
+        other_on = bool(getattr(s, f"{other}_enabled", other == "platega"))
+
+        if not new_value and not other_on:
+            await callback.answer("Нельзя отключить оба шлюза", show_alert=True)
+            return
+        if new_value and not configured.get(provider):
+            await callback.answer(
+                f"Ключи {title} не заданы в .env — включить шлюз нельзя",
+                show_alert=True,
+            )
+            return
+
+        setattr(s, f"{provider}_enabled", new_value)
+        await session.commit()
+
+    await callback.answer(f"{title}: {'включён' if new_value else 'выключен'}")
+    await _render_payments(callback.message)
+
+
 # ========= ПОЛЬЗОВАТЕЛИ И ПОДПИСКИ =========
 @router.callback_query(F.data.in_({"adm:users", "usr:menu"}))
 async def users_menu(callback: CallbackQuery, state: FSMContext):
@@ -411,6 +493,10 @@ async def _render_custom(msg: Message):
     ) or "• —"
     trial = f"включена, {s.trial_days} дн. · бесплатно" if s.trial_enabled else "выключена"
     site_line = "✅ показывается клиентам" if getattr(s, "site_enabled", True) else "❌ скрыт от клиентов"
+    payments_line = (
+        f"Platega {'✅' if getattr(s, 'platega_enabled', True) else '❌'} · "
+        f"Rollypay {'✅' if getattr(s, 'rollypay_enabled', False) else '❌'}"
+    )
     if getattr(s, "emoji_enabled", False):
         emoji_line = f"✅ {s.emoji_pack_name or 'включён'}"
     else:
@@ -423,6 +509,7 @@ async def _render_custom(msg: Message):
         f"📱 Устройство: <b>{fmt_money(float(s.device_price_month))}₽/мес</b> · "
         f"<b>{fmt_money(float(s.device_price_day))}₽/день</b>\n"
         f"🌐 Сайт: <b>{site_line}</b>\n"
+        f"💳 Платёжные системы: <b>{payments_line}</b>\n"
         f"😀 Эмодзи-пак: <b>{emoji_line}</b>\n"
         f"📢 Канал: <b>{s.channel_url or '—'}</b>\n"
         f"👨‍💻 Поддержка: <b>{s.support_url or '—'}</b>\n"
