@@ -94,8 +94,8 @@ class Plan(Base):
 # минимальные цены — константы, админ не может поставить ниже
 MIN_PRICES = {"1m": 250, "3m": 650, "6m": 1150, "12m": 2000}
 
-# Лимит одной транзакции у платёжного партнёра Platega.
-MAX_TRANSACTION_RUB = 10_000.0
+# Лимит одной транзакции (PAYMENT_MAX_TRANSACTION_RUB из env, по умолчанию 10 000 ₽).
+MAX_TRANSACTION_RUB = float(settings.PAYMENT_MAX_TRANSACTION_RUB or 10_000.0)
 
 
 class PaymentUnavailable(RuntimeError):
@@ -104,7 +104,16 @@ class PaymentUnavailable(RuntimeError):
 
 def platega_configured() -> bool:
     """Подключены ли ключи Platega (без них оплата невозможна)."""
-    return bool(settings.PLATEGA_MERCHANT_ID and settings.PLATEGA_SECRET_KEY)
+    from payments.platega import PlategaProvider
+
+    return PlategaProvider().configured()
+
+
+def rollypay_configured() -> bool:
+    """Подключены ли ключи Rollypay."""
+    from payments.rollypay import RollypayProvider
+
+    return RollypayProvider().configured()
 
 DEFAULT_PLANS = [
     ("1d",  "1 день",    1,   49.0,   0, False),  # приз рулетки, не продаётся
@@ -912,48 +921,59 @@ async def create_payment(
     amount: float,
     payment_method: str = "sbp",
     user_email: str | None = None,
+    provider: str = "platega",
 ) -> dict:
     """
-    Создаёт платёж в Platega и сохраняет запись в БД бота.
+    Создаёт платёж через выбранный провайдер (platega | rollypay) и пишет
+    запись в БД бота. Тонкая обёртка над payments.service.
 
-    Использует актуальную ручку Platega `POST /transaction/process`.
-    Возвращает: {'payment_url': str, 'payment_id': str, 'order_id': str}
-
-    Если Platega не настроена, выбрасывает PaymentUnavailable — вызывающий
-    код должен показать пользователю «Оплата временно недоступна».
+    Возвращает: {'payment_url': str, 'payment_id': str, 'order_id': str, 'provider': str}.
+    Если провайдер не активен — выбрасывает PaymentUnavailable.
     """
     import json
     from uuid import uuid4
 
-    import aiohttp
+    from payments import (
+        CreatePaymentInput,
+        PaymentProviderError,
+        active_providers,
+        create_payment as service_create_payment,
+        get_provider,
+    )
 
     amount = float(amount)
     if amount <= 0:
         raise ValueError("Некорректная сумма платежа")
-    if amount > MAX_TRANSACTION_RUB:
+    limit = MAX_TRANSACTION_RUB
+    if amount > limit:
         raise ValueError(
-            f"Сумма одной транзакции не может превышать {MAX_TRANSACTION_RUB:.0f} ₽"
+            f"Сумма одной транзакции не может превышать {limit:.0f} ₽"
         )
 
     user_email = (user_email or "").strip()
     if not user_email:
         raise ValueError("Не указан email для чека")
 
-    if not settings.PLATEGA_MERCHANT_ID or not settings.PLATEGA_SECRET_KEY:
+    provider_id = (provider or "platega").strip().lower()
+    try:
+        get_provider(provider_id)
+    except PaymentProviderError as exc:
+        raise PaymentUnavailable(str(exc)) from exc
+
+    current_settings = await get_settings()
+    if provider_id not in active_providers(current_settings):
         raise PaymentUnavailable("Платёжный провайдер не подключён")
 
     order_id = str(uuid4())
-    method_id = {"sbp": 2, "card": 11, "crypto": 13}.get(payment_method, 2)
-
     payment = Payment(
         user_id=tg_id,
         amount=amount,
         kind="subscription",
         order_id=order_id,
-        provider="platega",
+        provider=provider_id,
         status="pending",
         meta=json.dumps(
-            {"plan_key": plan_key, "payment_method": payment_method, "provider": "platega"}
+            {"plan_key": plan_key, "payment_method": payment_method, "provider": provider_id}
         ),
     )
 
@@ -961,25 +981,12 @@ async def create_payment(
         session.add(payment)
         await session.commit()
         await session.refresh(payment)
-
         user = await session.get(User, tg_id)
         username = user.username if user else None
 
-    use_sandbox = settings.PLATEGA_USE_SANDBOX
-    api_url = (settings.PLATEGA_SANDBOX_URL if use_sandbox else settings.PLATEGA_API_URL).strip()
-    if not api_url:
-        raise PaymentUnavailable("PLATEGA_API_URL не задан")
-    # Старые .env могли хранить устаревший /api/v1/transactions — приводим к новой ручке.
-    if "/api/v1/" in api_url:
-        from urllib.parse import urlsplit, urlunsplit
-        parts = urlsplit(api_url)
-        api_url = urlunsplit((parts.scheme, parts.netloc, "/transaction/process", "", ""))
-    elif not api_url.rstrip("/").endswith("/transaction/process"):
-        api_url = api_url.rstrip("/") + "/transaction/process"
-
     # В автономном режиме ни сайта, ни мини-приложения нет: после оплаты
     # возвращаем пользователя в Telegram-бота.
-    if is_autonomous(await get_settings()):
+    if is_autonomous(current_settings):
         app_url = f"https://t.me/{settings.bot_username}"
         success_path = ""
         failed_path = ""
@@ -990,74 +997,57 @@ async def create_payment(
     if not app_url.startswith("http"):
         app_url = f"https://{app_url}"
 
-    payload = {
-        "paymentMethod": method_id,
-        "paymentDetails": {
-            "amount": amount,
-            "currency": "RUB",
-        },
-        "description": f"Подписка RAVACONNECT · {plan_key}",
-        "return": f"{app_url.rstrip('/')}{success_path}",
-        "failedUrl": f"{app_url.rstrip('/')}{failed_path}",
-        "payload": order_id,
-        "orderId": order_id,
-        "metadata": {
-            "user_email": user_email,
-            "userId": str(tg_id),
-            **({"userName": f"@{username}"} if username else {}),
-        },
-    }
+    data = CreatePaymentInput(
+        order_id=order_id,
+        amount=amount,
+        payment_method=payment_method,
+        plan_key=plan_key,
+        user_id=tg_id,
+        user_email=user_email,
+        username=f"@{username}" if username else None,
+        return_url=f"{app_url.rstrip('/')}{success_path}",
+        failed_url=f"{app_url.rstrip('/')}{failed_path}",
+    )
 
-    headers = {
-        "X-MerchantId": settings.PLATEGA_MERCHANT_ID,
-        "X-Secret": settings.PLATEGA_SECRET_KEY,
-        "Content-Type": "application/json",
-    }
+    try:
+        result = await service_create_payment(provider_id, data)
+    except PaymentProviderError as exc:
+        async with SessionMaker() as session:
+            await session.execute(
+                update(Payment).where(Payment.order_id == order_id).values(status="failed")
+            )
+            await session.commit()
+        if exc.status:
+            raise Exception(str(exc)) from exc
+        raise PaymentUnavailable(str(exc)) from exc
 
-    async with aiohttp.ClientSession() as session:
-        async with session.post(api_url, json=payload, headers=headers) as resp:
-            text = await resp.text()
-            try:
-                data = json.loads(text) if text else {}
-            except json.JSONDecodeError:
-                data = {}
-
-            if resp.status == 200:
-                payment_url = data.get("redirect") or data.get("url")
-                if payment_url:
-                    transaction_id = data.get("transactionId") or data.get("id")
-                    async with SessionMaker() as db_session:
-                        await db_session.execute(
-                            update(Payment)
-                            .where(Payment.order_id == order_id)
-                            .values(
-                                platega_id=transaction_id,
-                                status="created",
-                                payment_url=payment_url,
-                            )
-                        )
-                        await db_session.commit()
-
-                    await _notify_web_payment_created(
-                        order_id, transaction_id, amount, plan_key, tg_id
-                    )
-                    return {
-                        "payment_url": payment_url,
-                        "payment_id": transaction_id,
-                        "order_id": order_id,
-                    }
-            else:
-                log.warning("Platega create failed: %s %s", resp.status, text)
-
+    id_field = "rollypay_id" if provider_id == "rollypay" else "platega_id"
     async with SessionMaker() as session:
         await session.execute(
             update(Payment)
             .where(Payment.order_id == order_id)
-            .values(status="failed")
+            .values(
+                **{id_field: result.payment_id or None},
+                status="created",
+                payment_url=result.payment_url,
+            )
         )
         await session.commit()
 
-    raise Exception("Не удалось создать платёж в Platega")
+    await _notify_web_payment_created(
+        order_id,
+        result.payment_id,
+        amount,
+        plan_key,
+        tg_id,
+        provider=provider_id,
+    )
+    return {
+        "payment_url": result.payment_url,
+        "payment_id": result.payment_id,
+        "order_id": order_id,
+        "provider": provider_id,
+    }
 
 
 async def _notify_web_payment_created(
@@ -1066,6 +1056,7 @@ async def _notify_web_payment_created(
     amount: float,
     plan_key: str,
     tg_id: int,
+    provider: str = "platega",
 ) -> None:
     """Уведомляем сайт о созданном платеже (best-effort)."""
     s = await get_settings()
@@ -1094,17 +1085,22 @@ async def _notify_web_payment_created(
                 "amount": amount,
                 "planKey": plan_key,
                 "userId": tg_id,
+                "provider": provider,
             },
         }
+        webhook_url = (settings.WEB_PAYMENT_WEBHOOK_URL or "").strip()
+        if not webhook_url:
+            webhook_url = f"{settings.web_api_url.rstrip('/')}/api/webhooks/platega"
+        raw_body = json.dumps(webhook_payload, sort_keys=True, separators=(",", ":"))
         signature = hmac.new(
             settings.WEBHOOK_SECRET.encode(),
-            json.dumps(webhook_payload, sort_keys=True).encode(),
+            raw_body.encode(),
             hashlib.sha256,
         ).hexdigest()
         async with aiohttp.ClientSession() as session:
             async with session.post(
-                f"{settings.web_api_url}/api/webhooks/platega",
-                json=webhook_payload,
+                webhook_url,
+                data=raw_body.encode(),
                 headers={
                     "Content-Type": "application/json",
                     "x-webhook-signature": signature,

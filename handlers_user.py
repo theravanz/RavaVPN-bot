@@ -1024,12 +1024,17 @@ async def buy_verify(callback: CallbackQuery, state: FSMContext):
 
     # Проверяем статус платежа в БД бота
     from database import SessionMaker, Payment, Subscription
-    from sqlalchemy import select, update
+    from sqlalchemy import or_, select, update
     from datetime import datetime, timedelta
 
     async with SessionMaker() as session:
         result = await session.execute(
-            select(Payment).where(Payment.platega_id == payment_id)
+            select(Payment).where(
+                or_(
+                    Payment.platega_id == payment_id,
+                    Payment.rollypay_id == payment_id,
+                )
+            )
         )
         payment = result.scalar_one_or_none()
 
@@ -1037,9 +1042,29 @@ async def buy_verify(callback: CallbackQuery, state: FSMContext):
         await callback.message.answer("❌ Платёж не найден")
         return
 
+    if payment.status == "created":
+        # Автоподтверждение без вебхука — только в тестовом режиме.
+        sandbox = (
+            settings.ROLLYPAY_USE_SANDBOX
+            if getattr(payment, "provider", "platega") == "rollypay"
+            else settings.PLATEGA_USE_SANDBOX
+        )
+        if not sandbox:
+            await callback.message.answer(
+                text=(
+                    "⏳ Платёж ещё не подтверждён. Подождите пару секунд "
+                    "и попробуйте снова."
+                ),
+                reply_markup=InlineKeyboardBuilder().button(
+                    text="🔍 Проверить",
+                    callback_data=f"buy:verify:{payment_id}",
+                ).adjust(1).as_markup(),
+            )
+            return
+
     if payment.status == "paid" or payment.status == "created":
         was_created = payment.status == "created"
-        # Для мока: сразу переводим в paid
+        # Для sandbox: сразу переводим в paid
         if was_created:
             async with SessionMaker() as session:
                 await session.execute(

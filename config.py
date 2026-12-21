@@ -53,10 +53,15 @@ class Settings(BaseSettings):
 
     # Общие настройки платежей.
     PAYMENT_MAX_TRANSACTION_RUB: float = 10000.0
+    # Отдельный лимит Rollypay, ₽. 0 — использовать PAYMENT_MAX_TRANSACTION_RUB.
+    ROLLYPAY_MAX_TRANSACTION_RUB: float = 0.0
     PAYMENT_METHODS_URL: str = ""
 
     # Webhook secret for bot-web communication — ОБЯЗАТЕЛЬНО задать в .env
     WEBHOOK_SECRET: str = ""
+    # Полный URL внутреннего вебхука «бот → сайт» о созданном платеже.
+    # Пусто — берётся {WEB_API_URL}/api/webhooks/platega.
+    WEB_PAYMENT_WEBHOOK_URL: str = ""
 
 
 settings = Settings()
@@ -71,6 +76,11 @@ def get_mirror_tokens() -> list[str]:
     if not settings.mirror_bot_tokens:
         return []
     return [x.strip() for x in settings.mirror_bot_tokens.split(",") if x.strip()]
+
+def platega_configured() -> bool:
+    """Подключены ли ключи Platega (без них оплата невозможна)."""
+    return bool(settings.PLATEGA_MERCHANT_ID and settings.PLATEGA_SECRET_KEY)
+
 
 def rollypay_configured() -> bool:
     """Подключены ли ключи Rollypay (API-ключ, секрет подписи и URL API)."""
