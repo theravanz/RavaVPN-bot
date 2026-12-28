@@ -1,4 +1,6 @@
 import asyncio
+import json
+import uuid
 from datetime import timedelta
 
 import aiohttp
@@ -11,10 +13,11 @@ from sqlalchemy import func, select
 
 from config import settings
 from database import (
-    MIN_PRICES, Payment, Plan, SessionMaker, Settings, Subscription, User,
+    MIN_PRICES, NotificationLog, Payment, Plan, SessionMaker, Settings,
+    Subscription, User,
     _utcnow, delete_promo, fmt_money, get_admin_summary, get_miniapp_tariff,
     get_miniapp_tariffs, get_plan, get_plans, get_promo, get_settings, get_stats,
-    is_autonomous,
+    is_autonomous, latest_paid_meta,
     list_promos, normalize_promo, platega_configured, promo_plan_label,
     rollypay_configured, save_promo, set_promo_plan_filter, toggle_promo,
     update_miniapp_tariff,
@@ -22,9 +25,19 @@ from database import (
 from filters import IsAdmin
 from keyboards import (
     admin_main_kb, back_kb, confirm_kb, custom_menu_kb, emoji_kb, logs_kb,
-    main_menu_keyboard, marketing_kb, payments_admin_kb, plan_kb,
+    main_menu_keyboard, marketing_kb, payments_admin_kb,
     prices_menu_kb, site_mode_kb, trial_kb, tz_kb, user_card_kb,
     users_menu_kb,
+)
+from pricing import (
+    MONTHS,
+    custom_monthly,
+    custom_range,
+    lte_steps,
+    months_key,
+    months_label,
+    price_breakdown,
+    traffic_steps,
 )
 
 router = Router()
@@ -360,8 +373,12 @@ async def _user_card_text(u: User) -> str:
         ) or 0
 
     if sub:
+        meta = await latest_paid_meta(u.id)
+        plan_id = str(meta.get("plan_id") or "").upper()
+        tariff = await get_miniapp_tariff(plan_id) if plan_id else None
         p = await get_plan(sub.plan)
-        sub_line = f"{p.name if p else sub.plan}, до {sub.expires_at:%d.%m.%Y}"
+        name = tariff.name if tariff else (p.name if p else sub.plan)
+        sub_line = f"{name}, до {sub.expires_at:%d.%m.%Y} · {sub.devices} устр."
     else:
         sub_line = "нет"
 
@@ -425,46 +442,380 @@ async def users_search_do(message: Message, state: FSMContext):
 
 
 # ========= ВЫДАЧА ПОДПИСКИ ВРУЧНУЮ =========
+# Тарифы те же, что в мини-приложении: LITE / BASIC / PRO / ULTRA / CUSTOM,
+# сроки 1/3/6/12 месяцев, скидки и сборка CUSTOM считаются по pricing.py.
+GRANT_DAYS = {1: 30, 3: 90, 6: 180, 12: 365}
+
+
+def _grant_step_label(step: dict) -> str:
+    gb = step.get("gb")
+    if gb is None:
+        return "∞"
+    if int(gb) >= 1024:
+        return "1 ТБ"
+    return f"{int(gb)} ГБ"
+
+
+def _grant_price_range(t):
+    if t.key == "CUSTOM":
+        return custom_range(t)
+    monthly = float(t.monthly_price or 0)
+    return monthly, monthly
+
+
+def _grant_tariff_kb(tariffs, uid: int):
+    kb = InlineKeyboardBuilder()
+    for t in tariffs:
+        if t.key == "CUSTOM":
+            low, high = custom_range(t)
+            label = f"🧩 CUSTOM — {fmt_money(low)}–{fmt_money(high)} ₽/мес"
+        else:
+            label = (
+                f"💎 {t.name} — {fmt_money(float(t.monthly_price))} ₽/мес · "
+                f"{t.devices} устр."
+            )
+        kb.button(text=label, callback_data=f"usr:g:tier:{t.key}")
+    kb.button(text="❌ Отмена", callback_data=f"usr:card:{uid}")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def _grant_tariff_text(t) -> str:
+    monthly = float(t.monthly_price or 0)
+    return (
+        f"💎 <b>{t.name}</b> — {fmt_money(monthly)} ₽/мес\n\n"
+        f"📶 Трафик: <b>{_traffic_label(t.base_gb)}</b>\n"
+        f"📡 Выделенный канал: <b>{_lte_label(t.lte_gb)}</b>\n"
+        f"💻 Устройств: <b>{t.devices}</b>\n"
+        f"🌍 Серверов: <b>{t.servers}</b>\n\n"
+        "Выбери срок подписки:"
+    )
+
+
+def _grant_custom_values(data: dict, t) -> tuple[int, int, int]:
+    traffic = traffic_steps(t)
+    lte = lte_steps(t)
+    traffic_idx = min(max(0, int(data.get("traffic_idx", 0))), len(traffic) - 1)
+    lte_idx = min(max(0, int(data.get("lte_idx", 0))), len(lte) - 1)
+    devices = min(max(1, int(data.get("devices", 1))), max(1, int(t.devices or 1)))
+    return traffic_idx, lte_idx, devices
+
+
+def _grant_custom_text(t, traffic_idx: int, lte_idx: int, devices: int) -> str:
+    traffic = traffic_steps(t)[traffic_idx]
+    lte = lte_steps(t)[lte_idx]
+    monthly = custom_monthly(t, traffic_idx, lte_idx, devices)
+    return (
+        "🧩 <b>Сборка CUSTOM</b>\n\n"
+        f"📶 Трафик: <b>{_grant_step_label(traffic)}</b>\n"
+        f"📡 Выделенный канал: <b>{_grant_step_label(lte)}</b>\n"
+        f"💻 Устройств: <b>{devices}</b>\n\n"
+        f"Итого: <b>{fmt_money(monthly)} ₽/мес</b>\n\n"
+        "<i>Настрой параметры и выбери срок.</i>"
+    )
+
+
+def _grant_custom_kb(t, traffic_idx: int, lte_idx: int, devices: int, uid: int):
+    traffic = traffic_steps(t)
+    lte = lte_steps(t)
+    next_traffic = (traffic_idx + 1) % len(traffic)
+    next_lte = (lte_idx + 1) % len(lte)
+    kb = InlineKeyboardBuilder()
+    kb.button(
+        text=f"📶 Трафик: {_grant_step_label(traffic[traffic_idx])} ▸",
+        callback_data=f"usr:g:c:traffic:{next_traffic}",
+    )
+    kb.button(
+        text=f"📡 Выделенный канал: {_grant_step_label(lte[lte_idx])} ▸",
+        callback_data=f"usr:g:c:lte:{next_lte}",
+    )
+    kb.button(text="➖", callback_data=f"usr:g:c:dev:{max(1, devices - 1)}")
+    kb.button(text=f"💻 {devices} устр.", callback_data="usr:g:noop")
+    kb.button(
+        text="➕",
+        callback_data=f"usr:g:c:dev:{min(max(1, int(t.devices or 1)), devices + 1)}",
+    )
+    kb.button(text="Дальше: срок →", callback_data="usr:g:next")
+    kb.button(text="↩️ Другой тариф", callback_data="usr:g:tiers")
+    kb.button(text="❌ Отмена", callback_data=f"usr:card:{uid}")
+    kb.adjust(1, 1, 3, 1, 1, 1)
+    return kb.as_markup()
+
+
+def _grant_duration_kb(t, monthly: float, uid: int):
+    kb = InlineKeyboardBuilder()
+    price_range = _grant_price_range(t)
+    for months in MONTHS:
+        p = price_breakdown(monthly, t.key, months, price_range)
+        label = f"{months_label(months)} — {fmt_money(p['total'])} ₽"
+        if p["benefit"]:
+            label += f" · выгода {fmt_money(p['benefit'])} ₽"
+        kb.button(text=label, callback_data=f"usr:g:dur:{months}")
+    kb.button(text="↩️ Другой тариф", callback_data="usr:g:tiers")
+    kb.button(text="❌ Отмена", callback_data=f"usr:card:{uid}")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+async def _render_grant_tariffs(message: Message, uid: int, data: dict | None = None):
+    tariffs = await get_miniapp_tariffs(only_active=True)
+    if not tariffs:
+        await _render(
+            message,
+            "⚠️ Нет активных тарифов. Включи хотя бы один в кастомизации.",
+            back_kb(f"usr:card:{uid}"),
+        )
+        return
+    await _render(
+        message,
+        f"🎁 <b>Выдача подписки</b>\n\n"
+        f"👤 Юзер: <code>{uid}</code>\n"
+        "Выбери тариф — как в мини-приложении:",
+        _grant_tariff_kb(tariffs, uid),
+    )
+
+
 @router.callback_query(F.data.startswith("usr:grant:"))
 async def grant_start(callback: CallbackQuery, state: FSMContext):
     uid = int(callback.data.split(":")[2])
     await state.set_state(UserStates.grant)
-    await state.update_data(uid=uid)
+    await state.update_data(uid=uid, tier=None)
     await callback.answer()
+    await _render_grant_tariffs(callback.message, uid)
+
+
+@router.callback_query(UserStates.grant, F.data == "usr:g:noop")
+async def grant_noop(callback: CallbackQuery):
+    await callback.answer()
+
+
+@router.callback_query(UserStates.grant, F.data == "usr:g:tiers")
+async def grant_tiers(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    uid = data.get("uid")
+    if not uid:
+        await callback.answer("Начни выдачу заново из карточки юзера", show_alert=True)
+        return
+    await callback.answer()
+    await _render_grant_tariffs(callback.message, int(uid))
+
+
+@router.callback_query(UserStates.grant, F.data.startswith("usr:g:tier:"))
+async def grant_tier(callback: CallbackQuery, state: FSMContext):
+    key = callback.data.split(":")[3]
+    t = await get_miniapp_tariff(key)
+    if not t or not t.is_active:
+        await callback.answer("❌ Тариф недоступен", show_alert=True)
+        return
+    data = await state.get_data()
+    uid = int(data.get("uid") or 0)
+    if not uid:
+        await callback.answer("Начни выдачу заново из карточки юзера", show_alert=True)
+        return
+    await callback.answer()
+
+    if key == "CUSTOM":
+        await state.update_data(
+            tier=key, traffic_idx=0, lte_idx=0, devices=1,
+            monthly=None, traffic_gb=None, lte_gb=None,
+        )
+    else:
+        monthly = float(t.monthly_price or 0)
+        await state.update_data(
+            tier=key,
+            monthly=monthly,
+            devices=int(t.devices or 1),
+            traffic_gb=t.base_gb,
+            lte_gb=t.lte_gb,
+        )
+        await _render(
+            callback.message,
+            f"🎁 <b>Выдача подписки</b> · юзер <code>{uid}</code>\n\n"
+            + _grant_tariff_text(t),
+            _grant_duration_kb(t, monthly, uid),
+        )
+        return
+
+    traffic_idx, lte_idx, devices = _grant_custom_values(await state.get_data(), t)
     await _render(
         callback.message,
-        f"🎁 Выдаём подписку юзеру <code>{uid}</code>.\nВыбери тариф:",
-        plan_kb(await get_plans()),
+        f"🎁 <b>Выдача подписки</b> · юзер <code>{uid}</code>\n\n"
+        + _grant_custom_text(t, traffic_idx, lte_idx, devices),
+        _grant_custom_kb(t, traffic_idx, lte_idx, devices, uid),
     )
 
 
-@router.callback_query(UserStates.grant, F.data.startswith("usr:plan:"))
+@router.callback_query(UserStates.grant, F.data.startswith("usr:g:c:"))
+async def grant_custom(callback: CallbackQuery, state: FSMContext):
+    parts = callback.data.split(":")
+    action = parts[3]
+    data = await state.get_data()
+    uid = int(data.get("uid") or 0)
+    t = await get_miniapp_tariff(data.get("tier", ""))
+    if not t or t.key != "CUSTOM" or not uid:
+        await callback.answer("⚠️ Начни выдачу заново", show_alert=True)
+        return
+    traffic_idx, lte_idx, devices = _grant_custom_values(data, t)
+
+    if action == "traffic":
+        traffic_idx = min(max(0, int(parts[4])), len(traffic_steps(t)) - 1)
+    elif action == "lte":
+        lte_idx = min(max(0, int(parts[4])), len(lte_steps(t)) - 1)
+    elif action == "dev":
+        devices = min(max(1, int(parts[4])), max(1, int(t.devices or 1)))
+
+    await state.update_data(
+        traffic_idx=traffic_idx, lte_idx=lte_idx, devices=devices,
+    )
+    await callback.answer()
+    await _render(
+        callback.message,
+        f"🎁 <b>Выдача подписки</b> · юзер <code>{uid}</code>\n\n"
+        + _grant_custom_text(t, traffic_idx, lte_idx, devices),
+        _grant_custom_kb(t, traffic_idx, lte_idx, devices, uid),
+    )
+
+
+@router.callback_query(UserStates.grant, F.data == "usr:g:next")
+async def grant_custom_next(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    uid = int(data.get("uid") or 0)
+    t = await get_miniapp_tariff(data.get("tier", ""))
+    if not t or t.key != "CUSTOM" or not uid:
+        await callback.answer("⚠️ Начни выдачу заново", show_alert=True)
+        return
+    traffic_idx, lte_idx, devices = _grant_custom_values(data, t)
+    traffic = traffic_steps(t)[traffic_idx]
+    lte = lte_steps(t)[lte_idx]
+    monthly = custom_monthly(t, traffic_idx, lte_idx, devices)
+    await state.update_data(
+        monthly=monthly,
+        devices=devices,
+        traffic_gb=traffic["gb"],
+        lte_gb=lte["gb"],
+    )
+    await callback.answer()
+    await _render(
+        callback.message,
+        f"🎁 <b>Выдача подписки</b> · юзер <code>{uid}</code>\n\n"
+        f"🧩 <b>CUSTOM</b> — {fmt_money(monthly)} ₽/мес\n\n"
+        f"📶 {_grant_step_label(traffic)} · "
+        f"📡 Выделенный канал {_grant_step_label(lte)} · "
+        f"💻 {devices} устр.\n\n"
+        "Выбери срок подписки:",
+        _grant_duration_kb(t, monthly, uid),
+    )
+
+
+@router.callback_query(UserStates.grant, F.data.startswith("usr:g:dur:"))
 async def grant_apply(callback: CallbackQuery, state: FSMContext):
-    plan = await get_plan(callback.data.split(":")[2])
-    if not plan:
-        await callback.answer("❌ Тариф не найден", show_alert=True)
+    data = await state.get_data()
+    uid = int(data.get("uid") or 0)
+    t = await get_miniapp_tariff(data.get("tier", ""))
+    if not t or not uid:
+        await callback.answer("⚠️ Начни выдачу заново", show_alert=True)
         return
 
-    data = await state.get_data()
-    uid = data["uid"]
+    months = int(callback.data.split(":")[3])
+    if months not in MONTHS:
+        await callback.answer("❌ Неверный срок", show_alert=True)
+        return
+
+    plan_key = months_key(months)
+    plan = await get_plan(plan_key)
+    days = plan.days if plan and plan.days > 0 else GRANT_DAYS.get(months, 30)
+    devices = int(data.get("devices") or t.devices or 1)
+    traffic_gb = data.get("traffic_gb", t.base_gb)
+    lte_gb = data.get("lte_gb", t.lte_gb)
     now = _utcnow()
 
     async with SessionMaker() as session:
         current = await session.scalar(
             select(Subscription)
-            .where(Subscription.user_id == uid, Subscription.expires_at > now)
+            .where(
+                Subscription.user_id == uid,
+                Subscription.status != "cancelled",
+                Subscription.expires_at > now,
+            )
             .order_by(Subscription.expires_at.desc())
         )
         base = current.expires_at if current else now
-        expires = base + timedelta(days=plan.days)
-        session.add(Subscription(user_id=uid, plan=plan.key, created_at=now, expires_at=expires))
+        expires = base + timedelta(days=days)
+
+        sub = Subscription(
+            user_id=uid,
+            plan=plan_key,
+            status="active",
+            devices=devices,
+            created_at=now,
+            started_at=now,
+            expires_at=expires,
+        )
+        session.add(sub)
+        await session.flush()
+
+        # Пишем paid-платёж с той же meta, что и покупка в мини-приложении:
+        # по ней мини-апп показывает тариф/трафик и синхронизирует Remnawave.
+        meta = {
+            "plan_key": plan_key,
+            "plan_id": t.key,
+            "months": months,
+            "devices": devices,
+            "traffic_gb": traffic_gb,
+            "lte_gb": lte_gb,
+            "source": "bot_admin",
+            "granted_by": callback.from_user.id,
+        }
+        payment = Payment(
+            user_id=uid,
+            amount=0,
+            kind="subscription",
+            order_id=uuid.uuid4().hex,
+            provider="admin",
+            status="paid",
+            meta=json.dumps(meta, ensure_ascii=False),
+            created_at=now,
+        )
+        session.add(payment)
+        await session.flush()
+
+        # Ручная выдача не должна слать юзеру/владельцу уведомление «оплата
+        # получена» — воркер выбирает все paid-платежи из payments.
+        session.add(NotificationLog(
+            key=f"payment_paid:{payment.id}"[:160],
+            kind="payment_paid",
+            user_id=uid,
+        ))
+        session.add(NotificationLog(
+            key=f"subscription:{sub.id}"[:160],
+            kind="subscription",
+            user_id=uid,
+        ))
         await session.commit()
 
     await state.clear()
-    await callback.answer("✅ Выдано", show_alert=True)
-    await callback.message.answer(
-        f"✅ <b>{plan.name}</b> выдана юзеру <code>{uid}</code>\n"
-        f"Действует до: <b>{expires:%d.%m.%Y}</b>"
+    await callback.answer("✅ Выдано")
+
+    traffic = _traffic_label(traffic_gb)
+    lte_line = f"\n📡 Выделенный канал: <b>{lte_gb} ГБ</b>" if lte_gb else ""
+    stacked = "\n<i>Срок добавлен к текущей подписке.</i>" if current else ""
+    kb = InlineKeyboardBuilder()
+    kb.button(text="👤 К пользователю", callback_data=f"usr:card:{uid}")
+    kb.button(text="👥 К списку", callback_data="usr:menu")
+    kb.adjust(1)
+    await _render(
+        callback.message,
+        (
+            "✅ <b>Подписка выдана</b>\n\n"
+            f"👤 Юзер: <code>{uid}</code>\n"
+            f"💎 Тариф: <b>{t.name}</b>\n"
+            f"⏰ Срок: <b>{months_label(months)}</b>\n"
+            f"💻 Устройств: <b>{devices}</b>\n"
+            f"📶 Трафик: <b>{traffic}</b>{lte_line}\n"
+            f"📅 Действует до: <b>{expires:%d.%m.%Y}</b>"
+            f"{stacked}"
+        ),
+        kb.as_markup(),
     )
 
 

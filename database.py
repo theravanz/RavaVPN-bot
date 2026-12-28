@@ -888,11 +888,16 @@ async def get_stats() -> dict:
             select(Subscription).where(Subscription.expires_at > now)
         )).all()
 
+        # Ручные выдачи из админки (provider='admin', сумма 0) не считаем покупками.
         buys_count = await session.scalar(
-            select(func.count()).select_from(Payment).where(Payment.kind == "subscription")
+            select(func.count()).select_from(Payment).where(
+                Payment.kind == "subscription", Payment.provider != "admin"
+            )
         ) or 0
         buys_sum = await session.scalar(
-            select(func.coalesce(func.sum(Payment.amount), 0)).where(Payment.kind == "subscription")
+            select(func.coalesce(func.sum(Payment.amount), 0)).where(
+                Payment.kind == "subscription", Payment.provider != "admin"
+            )
         ) or 0
         topups_count = await session.scalar(
             select(func.count()).select_from(Payment).where(Payment.kind == "topup")

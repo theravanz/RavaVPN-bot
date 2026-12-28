@@ -226,15 +226,6 @@ def user_card_kb(uid: int, banned: bool):
     return kb.as_markup()
 
 
-def plan_kb(plans):
-    """plans — продаваемые тарифы для ручной выдачи."""
-    kb = InlineKeyboardBuilder()
-    for p in plans:
-        kb.button(text=f"⏰ {p.name}", callback_data=f"usr:plan:{p.key}")
-    kb.button(text="❌ Отмена", callback_data="usr:menu")
-    kb.adjust(1)
-    return kb.as_markup()
-
 def site_mode_kb(s: Settings):
     kb = InlineKeyboardBuilder()
     enabled = bool(getattr(s, "site_enabled", True))
