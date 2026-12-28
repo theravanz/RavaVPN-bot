@@ -33,6 +33,7 @@ from database import (
     latest_user_subscription,
     mark_notified,
     save_device_snapshot,
+    sync_promo_redemptions,
     users_with_soon_expiring,
 )
 from notifications import (
@@ -447,6 +448,7 @@ async def notification_worker(bot: Bot) -> None:
     while True:
         try:
             await notify_new_users(bot)
+            await sync_promo_redemptions()
             await remind_pending_payments(bot)
             await notify_failed_payments(bot)
             await notify_paid_payments(bot)

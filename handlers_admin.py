@@ -1,7 +1,7 @@
 import asyncio
 import json
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import aiohttp
 from aiogram import Bot, Router, F
@@ -16,11 +16,12 @@ from database import (
     MIN_PRICES, NotificationLog, Payment, Plan, SessionMaker, Settings,
     Subscription, User,
     _utcnow, delete_promo, fmt_money, get_admin_summary, get_miniapp_tariff,
-    get_miniapp_tariffs, get_plan, get_plans, get_promo, get_settings, get_stats,
+    get_miniapp_tariffs, get_plan, get_plans, get_promo, get_promo_stats,
+    get_settings, get_stats,
     is_autonomous, latest_paid_meta,
     list_promos, normalize_promo, platega_configured, promo_plan_label,
-    rollypay_configured, save_promo, set_promo_plan_filter, toggle_promo,
-    update_miniapp_tariff,
+    rollypay_configured, save_promo, set_promo_plan_filter, sync_promo_redemptions,
+    toggle_promo, update_miniapp_tariff,
 )
 from filters import IsAdmin
 from keyboards import (
@@ -230,6 +231,10 @@ async def admin_stats(callback: CallbackQuery):
     plans_lines = "\n".join(
         f"⏰ {p.name}: {st['plan_counts'].get(p.key, 0)}" for p in st["plans"]
     )
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎁 Статистика по промокодам", callback_data="adm:promo_stats")
+    kb.button(text="⬅️ Назад", callback_data="adm:main")
+    kb.adjust(1)
     await _render(
         callback.message,
         f"📊 <b>Статистика бота {s.bot_name}</b>\n\n"
@@ -244,8 +249,68 @@ async def admin_stats(callback: CallbackQuery):
         f"💰 <b>Пополнения и покупки</b>\n"
         f"Покупок подписок: <b>{st['buys_count']}</b> на <b>{fmt_money(st['buys_sum'])} ₽</b>\n"
         f"Пополнений баланса: <b>{st['topups_count']}</b> на <b>{fmt_money(st['topups_sum'])} ₽</b>",
-        back_kb(),
+        kb.as_markup(),
     )
+
+
+@router.callback_query(F.data == "adm:promo_stats")
+async def admin_promo_stats(callback: CallbackQuery):
+    await sync_promo_redemptions()
+    st = await get_promo_stats()
+    await callback.answer()
+
+    lines = [
+        "🎁 <b>Статистика по промокодам</b>\n",
+        f"Всего кодов: <b>{st['total_codes']}</b> "
+        f"(активных: <b>{st['active_codes']}</b>)\n"
+        f"✅ Оплачено использований: <b>{st['paid_uses']}</b>\n"
+        f"⏳ Ожидают оплаты: <b>{st['pending_uses']}</b>\n"
+        f"❌ Отменено/не оплачено: <b>{st['failed_uses']}</b>\n"
+        f"👥 Уникальных пользователей: <b>{st['unique_users']}</b>\n"
+        f"💰 Выручка по промокодам: <b>{fmt_money(st['revenue'])} ₽</b>",
+    ]
+
+    promos = st["promos"]
+    if not promos:
+        lines.append("\nПромокодов пока нет.")
+    else:
+        lines.append("\n📋 <b>По промокодам</b>")
+        shown = 0
+        for p in promos:
+            if shown >= 15 or sum(len(x) for x in lines) > 3200:
+                break
+            kind = PROMO_KINDS.get(p["kind"], p["kind"])
+            if p["kind"] == "percent":
+                kind += f" {fmt_money(p['value'])}%"
+            elif p["kind"] == "fixed":
+                kind += f" {fmt_money(p['value'])} ₽"
+            limit = "∞" if not p["max_uses"] else str(p["max_uses"])
+            mark = "✅" if p["is_active"] else "⏸"
+            item = (
+                f"\n{mark} <b>{p['code']}</b> — {kind}\n"
+                f"   Оплачено: <b>{p['paid']}</b> / {limit} · "
+                f"резерв: {p['pending']} · отменено: {p['failed']}\n"
+                f"   Выручка: <b>{fmt_money(p['revenue'])} ₽</b> · "
+                f"пользователей: <b>{p['unique_users']}</b>"
+            )
+            if p["last_used_at"]:
+                last_at = p["last_used_at"]
+                if isinstance(last_at, str):
+                    try:
+                        last_at = datetime.fromisoformat(last_at)
+                    except ValueError:
+                        last_at = None
+                if last_at:
+                    item += f"\n   Последнее использование: {last_at:%d.%m.%Y %H:%M}"
+            lines.append(item)
+            shown += 1
+        if len(promos) > shown:
+            lines.append(f"\n…и ещё {len(promos) - shown} промокодов")
+
+    kb = InlineKeyboardBuilder()
+    kb.button(text="⬅️ К статистике", callback_data="adm:stats")
+    kb.adjust(1)
+    await _render(callback.message, "\n".join(lines), kb.as_markup())
 
 
 # ========= ПЛАТЁЖНЫЕ СИСТЕМЫ =========

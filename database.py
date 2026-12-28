@@ -677,6 +677,145 @@ async def set_promo_redemption(order_id: str, status: str) -> None:
         await session.commit()
 
 
+async def sync_promo_redemptions(stale_after_hours: int = 24) -> None:
+    """Досинхронизирует резервы промокодов со статусами платежей.
+
+    Оплаченный платёж подтверждает использование, неудачный/отменённый —
+    освобождает резерв. Зависшие резервы без оплаты старше указанного срока
+    тоже освобождаются, чтобы не блокировать лимит промокода.
+    """
+    now = _utcnow()
+    cutoff = now - timedelta(hours=stale_after_hours) if stale_after_hours > 0 else None
+    async with SessionMaker() as session:
+        rows = (
+            await session.execute(
+                select(PromoRedemption, Payment.status)
+                .outerjoin(Payment, Payment.order_id == PromoRedemption.order_id)
+                .where(PromoRedemption.status == "pending")
+            )
+        ).all()
+        changed = False
+        for redemption, pay_status in rows:
+            new_status: str | None = None
+            if pay_status == "paid":
+                new_status = "paid"
+            elif pay_status in ("failed", "cancelled"):
+                new_status = "failed"
+            elif cutoff and redemption.created_at and redemption.created_at < cutoff:
+                new_status = "failed"
+            if not new_status:
+                continue
+            if new_status == "failed":
+                promo = await session.get(PromoCode, redemption.code)
+                if promo and (promo.used_count or 0) > 0:
+                    promo.used_count -= 1
+            redemption.status = new_status
+            changed = True
+        if changed:
+            await session.commit()
+
+
+async def get_promo_stats() -> dict:
+    """Сводная статистика по промокодам и их использованиям."""
+    async with SessionMaker() as session:
+        promos = list(
+            (await session.scalars(
+                select(PromoCode).order_by(PromoCode.created_at.desc())
+            )).all()
+        )
+        redemptions = (
+            await session.execute(
+                select(
+                    PromoRedemption.code,
+                    PromoRedemption.status,
+                    func.count(),
+                    func.count(func.distinct(PromoRedemption.user_id)),
+                    func.max(PromoRedemption.created_at),
+                ).group_by(PromoRedemption.code, PromoRedemption.status)
+            )
+        ).all()
+        revenue_rows = (
+            await session.execute(
+                select(
+                    PromoRedemption.code,
+                    func.coalesce(func.sum(Payment.amount), 0),
+                )
+                .join(Payment, Payment.order_id == PromoRedemption.order_id)
+                .where(
+                    PromoRedemption.status == "paid",
+                    Payment.status == "paid",
+                )
+                .group_by(PromoRedemption.code)
+            )
+        ).all()
+        unique_users = await session.scalar(
+            select(func.count(func.distinct(PromoRedemption.user_id))).where(
+                PromoRedemption.status == "paid"
+            )
+        ) or 0
+
+    by_code: dict[str, dict] = {}
+    total = {"paid": 0, "pending": 0, "failed": 0}
+    for code, status, count, users, last_at in redemptions:
+        entry = by_code.setdefault(
+            code,
+            {
+                "paid": 0, "pending": 0, "failed": 0,
+                "unique_users": 0, "last_used_at": None,
+            },
+        )
+        count = int(count or 0)
+        if status in ("paid", "pending", "failed"):
+            entry[status] += count
+            total[status] += count
+        if status == "paid":
+            entry["unique_users"] = int(users or 0)
+            entry["last_used_at"] = last_at
+    revenue_by_code = {code: float(value or 0) for code, value in revenue_rows}
+
+    promo_items = []
+    for p in promos:
+        agg = by_code.get(
+            p.code,
+            {
+                "paid": 0, "pending": 0, "failed": 0,
+                "unique_users": 0, "last_used_at": None,
+            },
+        )
+        promo_items.append(
+            {
+                "code": p.code,
+                "kind": p.kind,
+                "value": float(p.value or 0),
+                "plan_keys": p.plan_keys,
+                "max_uses": int(p.max_uses or 0),
+                "used_count": int(p.used_count or 0),
+                "per_user_limit": int(p.per_user_limit or 0),
+                "is_active": bool(p.is_active),
+                "expires_at": p.expires_at,
+                "created_at": p.created_at,
+                "paid": agg["paid"],
+                "pending": agg["pending"],
+                "failed": agg["failed"],
+                "unique_users": agg["unique_users"],
+                "last_used_at": agg["last_used_at"],
+                "revenue": revenue_by_code.get(p.code, 0.0),
+            }
+        )
+    promo_items.sort(key=lambda x: (-x["paid"], -(x["pending"]), x["code"]))
+
+    return {
+        "total_codes": len(promos),
+        "active_codes": sum(1 for p in promos if p.is_active),
+        "paid_uses": total["paid"],
+        "pending_uses": total["pending"],
+        "failed_uses": total["failed"],
+        "unique_users": int(unique_users or 0),
+        "revenue": sum(revenue_by_code.values()),
+        "promos": promo_items,
+    }
+
+
 async def upsert_user(
     tg_id: int, username: str | None, bot_id: int | None = None
 ) -> bool:
