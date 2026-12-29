@@ -147,22 +147,36 @@ async def notify_paid_payments(bot: Bot) -> None:
         target_bot = await bot_for_user(user.id, bot)
 
         if payment.kind == "subscription":
-            sub = await latest_user_subscription(user.id)
-            # Вебхук сайта мог ещё не создать подписку — подождём следующий тик.
-            if not sub or sub.expires_at <= now:
-                if payment.created_at > now - timedelta(minutes=10):
-                    continue
-                text = (
-                    "✅ <b>Оплата получена</b>\n\n"
-                    f"💰 Сумма: <b>{fmt_money(float(payment.amount))} ₽</b>\n\n"
-                    "Подписка активируется в течение пары минут."
+            if meta.get("gift") or meta.get("is_gift"):
+                bot_username = (settings.bot_username or "").lstrip("@")
+                gift_url = (
+                    f"https://t.me/{bot_username}?start=gift_{payment.order_id}"
+                    if bot_username and payment.order_id else ""
                 )
-                label = None
+                text = (
+                    "🎁 <b>Подарок оплачен!</b>\n\n"
+                    "Отправьте эту ссылку другу, чтобы он активировал подписку:\n"
+                    f"{gift_url}"
+                )
+                await send_user(target_bot, user.id, text, subscription_kb(s))
+                label = "Подарочная подписка"
             else:
-                text = await build_purchase_text(user.id, float(payment.amount))
-                label, _, _ = await plan_context(user.id, sub.plan)
-
-            await send_user(target_bot, user.id, text, subscription_kb(s))
+                sub = await latest_user_subscription(user.id)
+            # Вебхук сайта мог ещё не создать подписку — подождём следующий тик.
+                if not (meta.get("gift") or meta.get("is_gift")):
+                    if not sub or sub.expires_at <= now:
+                        if payment.created_at > now - timedelta(minutes=10):
+                            continue
+                        text = (
+                            "✅ <b>Оплата получена</b>\n\n"
+                            f"💰 Сумма: <b>{fmt_money(float(payment.amount))} ₽</b>\n\n"
+                            "Подписка активируется в течение пары минут."
+                        )
+                        label = None
+                    else:
+                        text = await build_purchase_text(user.id, float(payment.amount))
+                        label, _, _ = await plan_context(user.id, sub.plan)
+                    await send_user(target_bot, user.id, text, subscription_kb(s))
             await send_admin(
                 target_bot,
                 build_payment_admin(

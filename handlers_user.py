@@ -195,6 +195,27 @@ async def cmd_start(message: Message, command: CommandObject = None):
             message.from_user.username,
         )
 
+    if args and args.startswith("gift_"):
+        gift_code = args[5:]
+        if not re.fullmatch(r"[0-9a-f-]{36}", gift_code, re.IGNORECASE):
+            await message.answer("⚠️ Ссылка на подарок недействительна.")
+            return
+        app = miniapp_url(s)
+        if not app:
+            await message.answer("Откройте мини-приложение, чтобы забрать подарок.")
+            return
+        kb = InlineKeyboardBuilder()
+        kb.button(
+            text="🎁 Забрать подарок",
+            web_app=WebAppInfo(url=f"{app.rstrip('/')}/gift?code={gift_code}"),
+        )
+        kb.adjust(1)
+        await message.answer(
+            "🎁 Вам подарили подписку! Нажмите кнопку, чтобы активировать её на этом аккаунте.",
+            reply_markup=kb.as_markup(),
+        )
+        return
+
     if args and args.startswith("ref_"):
         await handle_referral_start(message, args)
 
@@ -1024,6 +1045,7 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
             "traffic_gb": traffic_gb,
             "lte_gb": lte_gb,
             "is_gift": is_gift,
+            "gift": is_gift,
             "buyer_id": callback.from_user.id,
             "payment_method": pid or "sbp",
             "provider": result.get("provider", gateway),
@@ -1047,6 +1069,12 @@ async def buy_checkout(callback: CallbackQuery, state: FSMContext):
                 f"💰 Сумма: {amount:.2f}₽\n"
                 f"🆔 ID платежа: {result['payment_id']}\n\n"
                 "После оплаты нажмите «Проверить оплату».\n"
+                + (
+                    f"\n🎁 Ссылка для друга (отправьте после оплаты):\n"
+                    f"https://t.me/{settings.bot_username}?start=gift_{result['order_id']}\n"
+                    if is_gift else ""
+                )
+                +
                 f"🔗 <a href=\"{result['payment_url']}\">{result['payment_url']}</a>"
             ),
             reply_markup=InlineKeyboardBuilder().button(
@@ -1185,7 +1213,7 @@ async def buy_verify(callback: CallbackQuery, state: FSMContext):
         # реальные платежи сайта уже активируют подписку в вебхуке.
         from database import mark_notified
         apply_subscription = False
-        if was_created:
+        if was_created and not meta.get("gift"):
             apply_subscription = await mark_notified(
                 f"payment_applied:{payment.id}",
                 "subscription",
@@ -1217,7 +1245,18 @@ async def buy_verify(callback: CallbackQuery, state: FSMContext):
 
         # Уведомление об активации: сайт — только если он включён.
         s = await get_settings()
-        text = await build_purchase_text(callback.from_user.id, float(payment.amount))
+        if meta.get("gift"):
+            gift_link = (
+                f"https://t.me/{settings.bot_username}?start=gift_{payment.order_id}"
+                if payment.order_id else ""
+            )
+            text = (
+                "🎁 <b>Подарок оплачен!</b>\n\n"
+                "Отправьте эту ссылку другу, чтобы он активировал подписку:\n"
+                f"{gift_link}"
+            )
+        else:
+            text = await build_purchase_text(callback.from_user.id, float(payment.amount))
         kb = subscription_kb(s)
         await callback.message.answer(text=text, reply_markup=kb, parse_mode="HTML")
 

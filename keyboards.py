@@ -33,6 +33,7 @@ def main_menu_keyboard(s: Settings):
     # hybrid и autonomous: у бота всегда есть его собственное меню.
     # Выключение сайта скрывает только ссылки на сайт, но не разделы бота.
     kb.button(text="💎 Подписка", callback_data="menu:subscribe")
+    kb.button(text="🎁 Подарить подписку", callback_data="menu:gifts")
     kb.button(text="👥 Реф. программа", callback_data="menu:referral")
     if s.roulette_enabled:
         kb.button(text="🎲 Рулетка", callback_data="menu:roulette")
